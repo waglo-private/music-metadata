@@ -15,3 +15,7 @@ version = 1
 # Options for package discovery and filtering.
 # ignore_unpublished = false (default)
 # ignore = ["internal-*", "examples/*"]
+
+[git]
+# The single package of this repository is tagged v1.2.3, like upstream.
+short_tags = "@waglo-private/music-metadata"
