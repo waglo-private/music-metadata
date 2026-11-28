@@ -53,7 +53,7 @@ describe('browser root entry', () => {
   it('exports buffer writing without Node file writing, with an explicit Node entry', async () => {
     expect(browserRoot.updateBuffer).toBeTypeOf('function');
     expect(browserRoot).not.toHaveProperty('updateFile');
-    const nodeRoot = await import('music-metadata/node');
+    const nodeRoot = await import('@waglo-private/music-metadata/node');
     expect(nodeRoot.updateFile).toBe(updateFile);
     expect(nodeRoot.updateBuffer).toBe(updateNodeBuffer);
   });
