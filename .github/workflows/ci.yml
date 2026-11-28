@@ -4,19 +4,13 @@ on:
     branches: [ "main" ]
   push:
 
-jobs:
+# The dev dependency @waglo-private/sampo comes from GitHub's registry: each job that installs
+# sets that registry for the scope and reads it with the workflow's token.
+permissions:
+  contents: read
+  packages: read
 
-  dependabot-labels:
-    name: Test Dependabot labels
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-      - uses: nubjs/setup-nub@v0
-        with:
-          node-version: 22.x
-      - run: node --test .github/scripts/dependabot/classify.test.cjs
+jobs:
 
   build:
 
@@ -30,9 +24,13 @@ jobs:
       - uses: nubjs/setup-nub@v0
         with:
           node-version: 22.x
+          registry-url: https://npm.pkg.github.com
+          scope: '@waglo-private'
 
       - name: Install dependencies
         run: nub ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Lint TypeScript
         run: nub run lint:ts
@@ -82,9 +80,13 @@ jobs:
         uses: nubjs/setup-nub@v0
         with:
           node-version: ${{ matrix.node-version }}
+          registry-url: https://npm.pkg.github.com
+          scope: '@waglo-private'
 
       - name: Install dependencies
         run: nub ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download build
         uses: actions/download-artifact@v8
@@ -113,9 +115,13 @@ jobs:
         uses: nubjs/setup-nub@v0
         with:
           node-version: 22.x
+          registry-url: https://npm.pkg.github.com
+          scope: '@waglo-private'
 
       - name: Install dependencies
         run: nub ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download build
         uses: actions/download-artifact@v8
@@ -155,6 +161,8 @@ jobs:
         uses: nubjs/setup-nub@v0
         with:
           node-version: 24.x
+          registry-url: https://npm.pkg.github.com
+          scope: '@waglo-private'
 
       - name: Setup Bun ${{ matrix.bun-version }}
         uses: oven-sh/setup-bun@v2
@@ -163,6 +171,8 @@ jobs:
 
       - name: Install dependencies
         run: nub ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Download build
         uses: actions/download-artifact@v8

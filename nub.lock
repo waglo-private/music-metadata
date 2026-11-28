@@ -49,8 +49,8 @@ importers:
         specifier: 5.1.0
         version: 5.1.0(@types/node@26.6.11)(vite@8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(tsx@4.23.15)(yaml@2.9.1))(vitest@5.1.0)
       '@waglo-private/sampo':
-        specifier: 0.26.2
-        version: 0.26.2
+        specifier: 0.26.3
+        version: 0.26.3
       del-cli:
         specifier: ^8.0.1
         version: 8.0.1
@@ -695,14 +695,14 @@ packages:
   '@vitest/spy@5.1.0':
     resolution: {integrity: sha512-2DPO5OMHWKrBngC+fCmTQqemNF0gidRhp3lxbBmRhW+M1XJrfgPpqNqWVevXtn2f2ufD5ZaR1B6B641aAlcX5A==}
 
-  '@waglo-private/sampo-linux-x64@0.26.2':
-    resolution: {integrity: sha512-YHEZXoGrgtoeiHWf1EABcWldlRLRd9J3FZVkNHrzV7oZDvdvW7IM/7zLZZ0D0BR5QjqwcIKzR6IisoQLBfvAGg==}
+  '@waglo-private/sampo-linux-x64@0.26.3':
+    resolution: {integrity: sha512-vSJNozQcXnAJ17FAhqpDGqPOLulgOs80LYP6A+DcfUejjJuTlZVpIPbZuw2eMScsvNRobiUkVRJC6V5+98Cgjg==}
     cpu: [x64]
     os: [linux]
     hasBin: true
 
-  '@waglo-private/sampo@0.26.2':
-    resolution: {integrity: sha512-c2zFq72QeGvuqDGjav7bOessaPqfXbfkKns2aeaWDjvYWtyqhFmzauKEFKYa/c8RZvprDIm2Frb7KhMuHATsYA==}
+  '@waglo-private/sampo@0.26.3':
+    resolution: {integrity: sha512-qWZHdlKPGHOYkwN34duTivpx+wcJ9Of/M+GMpZPtIRRZVHrf6lu3HrbZk2RGPjgWBVioQRNy9Q9b0Y59fgLJ6w==}
     engines: {node: '>=26.10.0'}
     hasBin: true
 
@@ -2182,12 +2182,12 @@ snapshots:
 
   '@vitest/spy@5.1.0': {}
 
-  '@waglo-private/sampo-linux-x64@0.26.2':
+  '@waglo-private/sampo-linux-x64@0.26.3':
     optional: true
 
-  '@waglo-private/sampo@0.26.2':
+  '@waglo-private/sampo@0.26.3':
     optionalDependencies:
-      '@waglo-private/sampo-linux-x64': 0.26.2
+      '@waglo-private/sampo-linux-x64': 0.26.3
 
   abbrev@2.0.0: {}
 
