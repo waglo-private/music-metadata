@@ -1009,7 +1009,9 @@ appropriate implementation; named imports allow bundlers to remove unused readin
 or writing code.
 To read the updated metadata, use the [reading API](#reading-metadata).
 
-MP3, ADTS AAC and WAV write ID3v2.4; replacing ID3v2.2/2.3 requires `replaceId3: true`.
+MP3, ADTS AAC, WAV and AIFF write ID3v2.4. An existing ID3v2.3 tag is updated in place as ID3v2.3
+(Latin-1 or UTF-16 text, several values joined with `/`; frames that only exist in ID3v2.4, such as `TDRC`, are refused).
+Replacing ID3v2.2, or converting ID3v2.3 to ID3v2.4, requires `replaceId3: true`.
 For raw `.aac` files, writing supports ADTS MPEG-2/MPEG-4 streams, not ADIF or
 LOAS/LATM.
 The writer validates the first ADTS frame header and copies the audio

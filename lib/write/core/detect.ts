@@ -11,6 +11,7 @@ export type ContainerFormat =
   | 'mp3'
   | 'aac'
   | 'wav'
+  | 'aiff'
   | 'mp4'
   | 'ogg'
   | 'ape'
@@ -55,6 +56,8 @@ export async function detectFormat(source: ByteSource): Promise<ContainerFormat>
         return 'aac';
       case 'riff':
         return 'wav';
+      case 'aiff':
+        return 'aiff';
       case 'apev2':
         return 'ape';
       case 'wavpack':

@@ -362,6 +362,7 @@ const picardArtistKeys = {
   mp3: ['TPE1', 'TXXX:ARTISTS', 'TPE2', 'TXXX:ALBUMARTISTS'],
   aac: ['TPE1', 'TXXX:ARTISTS', 'TPE2', 'TXXX:ALBUMARTISTS'],
   wav: ['TPE1', 'TXXX:ARTISTS', 'TPE2', 'TXXX:ALBUMARTISTS'],
+  aiff: ['TPE1', 'TXXX:ARTISTS', 'TPE2', 'TXXX:ALBUMARTISTS'],
   mp4: ['©ART', '----:com.apple.iTunes:ARTISTS', 'aART', '----:com.apple.iTunes:ALBUMARTISTS'],
   ape: ['Artist', 'ARTISTS', 'Album Artist', 'ALBUMARTISTS'],
   wv: ['Artist', 'ARTISTS', 'Album Artist', 'ALBUMARTISTS'],

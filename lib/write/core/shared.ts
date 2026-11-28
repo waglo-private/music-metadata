@@ -40,13 +40,17 @@ export async function buildUpdate(
       const { buildWavUpdate } = await import('../wav/wav.js');
       return { format, ...(await buildWavUpdate(source, patch, options)) };
     }
+    case 'aiff': {
+      const { buildAiffUpdate } = await import('../aiff/aiff.js');
+      return { format, ...(await buildAiffUpdate(source, patch, options)) };
+    }
     case 'mp4':
       return { format, ...(await buildMp4Update(source, patch, options)), stageToFile: true };
     case 'ogg':
       return { format, ...(await buildOggUpdate(source, patch, options)), stageToFile: true };
   }
   if (format === 'flac' && options.replaceId3) {
-    throw new UnsupportedFeatureError('replaceId3 is only supported for MP3, ADTS AAC and WAV');
+    throw new UnsupportedFeatureError('replaceId3 is only supported for MP3, ADTS AAC, WAV and AIFF');
   }
   const update =
     format === 'flac'
@@ -68,7 +72,7 @@ export function assertPatch(patch: TagPatch): void {
 export function assertSupported(format: ContainerFormat): asserts format is Exclude<ContainerFormat, 'unknown'> {
   if (format === 'unknown') {
     throw new UnsupportedFormatError(
-      'Unsupported audio format; supported formats are FLAC, Ogg Vorbis/Opus, WAV, WMA/ASF, MP4, MP3, ADTS AAC (ID3v2.4), Monkey’s Audio, WavPack and Musepack (APEv2)'
+      'Unsupported audio format; supported formats are FLAC, Ogg Vorbis/Opus, WAV, AIFF, WMA/ASF, MP4, MP3, ADTS AAC (ID3v2.3 or ID3v2.4), Monkey’s Audio, WavPack and Musepack (APEv2)'
     );
   }
 }
