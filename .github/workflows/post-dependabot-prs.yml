@@ -27,9 +27,16 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts/dependabot
+      - uses: nubjs/setup-nub@v0
+        if: ${{ steps.dependabot-metadata.outputs.package-ecosystem == 'npm_and_yarn' }}
+        with:
+          node-version: 24.x
       - name: Install lockfile parser
         if: ${{ steps.dependabot-metadata.outputs.package-ecosystem == 'npm_and_yarn' }}
-        run: npm install --prefix "$RUNNER_TEMP/dependabot-labeler" --ignore-scripts --no-audit --no-fund --package-lock=false yaml@2.8.1
+        run: |
+          mkdir -p "$RUNNER_TEMP/dependabot-labeler"
+          echo '{"private":true}' > "$RUNNER_TEMP/dependabot-labeler/package.json"
+          nub add --dir "$RUNNER_TEMP/dependabot-labeler" --ignore-scripts yaml@2.8.1
       - name: Label dependency scope
         if: ${{ steps.dependabot-metadata.outputs.package-ecosystem == 'npm_and_yarn' }}
         uses: actions/github-script@v9

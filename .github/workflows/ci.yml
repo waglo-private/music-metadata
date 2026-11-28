@@ -1,7 +1,7 @@
 name: CI
 on:
   pull_request:
-    branches: [ "master" ]
+    branches: [ "main" ]
   push:
 
 jobs:
@@ -13,7 +13,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: nubjs/setup-nub@v0
         with:
           node-version: 22.x
       - run: node --test .github/scripts/dependabot/classify.test.cjs
@@ -26,29 +26,27 @@ jobs:
 
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v7
+      # Installs nub and the Node version asked for, as actions/setup-node does.
+      - uses: nubjs/setup-nub@v0
         with:
           node-version: 22.x
 
-      - name: Enable Corepack
-        run: corepack enable
-
-      - name: Yarn install
-        run: yarn install
+      - name: Install dependencies
+        run: nub ci
 
       - name: Lint TypeScript
-        run: yarn run lint:ts
+        run: nub run lint:ts
 
       - name: Lint Markdown
-        run: yarn run lint:md
+        run: nub run lint:md
 
       - name: Build with source maps
-        run: yarn run build:dev
+        run: nub run build:dev
 
       - name: Check generated metadata documentation
         run: |
           if ! git diff --exit-code -- doc/common_metadata.md; then
-            echo 'Metadata documentation is out of date. Run yarn build:dev and commit doc/common_metadata.md.'
+            echo 'Metadata documentation is out of date. Run nub run build:dev and commit doc/common_metadata.md.'
             exit 1
           fi
 
@@ -70,9 +68,6 @@ jobs:
 
     needs: build
 
-    env:
-      YARN_IGNORE_NODE: 1
-
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -83,18 +78,13 @@ jobs:
       - name: 'Checkout the repository'
         uses: actions/checkout@v7
 
-      - name: Test with Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v7
+      - name: Set up nub and Node.js ${{ matrix.node-version }}
+        uses: nubjs/setup-nub@v0
         with:
           node-version: ${{ matrix.node-version }}
 
-      - name: Install and enable Corepack
-        run: |
-          npm install --global corepack
-          corepack enable
-
       - name: Install dependencies
-        run: corepack yarn install --immutable
+        run: nub ci
 
       - name: Download build
         uses: actions/download-artifact@v8
@@ -102,7 +92,7 @@ jobs:
           name: build
 
       - name: Test with Node.js ${{ matrix.node-version }}
-        run: corepack yarn run test:compiled
+        run: nub run test:compiled
 
   coverage:
     name: Test coverage
@@ -114,24 +104,18 @@ jobs:
       contents: read
       id-token: write
 
-    env:
-      YARN_IGNORE_NODE: 1
-
     steps:
 
       - name: 'Checkout the repository'
         uses: actions/checkout@v7
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
+      - name: Set up nub and Node.js
+        uses: nubjs/setup-nub@v0
         with:
           node-version: 22.x
 
-      - name: Enable Corepack
-        run: corepack enable
-
       - name: Install dependencies
-        run: yarn install
+        run: nub ci
 
       - name: Download build
         uses: actions/download-artifact@v8
@@ -139,7 +123,7 @@ jobs:
           name: build
 
       - name: Generate coverage from TypeScript sources
-        run: yarn run test-coverage:compiled
+        run: nub run test-coverage:compiled
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
@@ -155,9 +139,6 @@ jobs:
 
     needs: build
 
-    env:
-      YARN_IGNORE_NODE: 1
-
     strategy:
       fail-fast: false
       matrix:
@@ -170,8 +151,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Node.js 24 for dependencies
-        uses: actions/setup-node@v7
+      - name: Set up nub and Node.js 24 for dependencies
+        uses: nubjs/setup-nub@v0
         with:
           node-version: 24.x
 
@@ -180,11 +161,8 @@ jobs:
         with:
           bun-version: ${{ matrix.bun-version }}
 
-      - name: Enable Corepack
-        run: corepack enable
-
       - name: Install dependencies
-        run: yarn install --immutable
+        run: nub ci
 
       - name: Download build
         uses: actions/download-artifact@v8

@@ -33,15 +33,14 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: nubjs/setup-nub@v0
         with:
           node-version: 24.x
           # No registry-url or NODE_AUTH_TOKEN: npm authenticates through OIDC.
 
+      # nub has no staged publish: the last step needs npm itself, 11.15 or later.
       - name: Install publishing tools
-        run: |
-          npm install --global 'npm@^11.15.0' corepack
-          corepack enable
+        run: npm install --global 'npm@^11.15.0'
 
       - name: Check branch
         run: |
@@ -51,7 +50,7 @@ jobs:
           }
 
       - name: Install dependencies
-        run: yarn install --immutable
+        run: nub ci
 
       - name: Bump version and create local release commit and tag
         id: release
@@ -64,14 +63,14 @@ jobs:
           esac
           git config user.name Borewit
           git config user.email Borewit@users.noreply.github.com
-          npm version "$VERSION_INCREMENT" --message 'chore: release v%s'
+          nub version "$VERSION_INCREMENT" --message 'chore: release v%s'
           echo "tag=v$(node -p 'require("./package.json").version')" >> "$GITHUB_OUTPUT"
 
       - name: Test package
-        run: yarn test
+        run: nub run test
 
       - name: Compile production package
-        run: yarn compile-src:prod
+        run: nub run compile-src:prod
 
       - name: Check release is ready to stage
         run: |
