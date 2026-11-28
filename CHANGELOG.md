@@ -1,5 +1,11 @@
 # @waglo-private/music-metadata
 
+## 13.1.3 — 2026-11-28
+
+### Patch changes
+
+- [4fb8778f](https://github.com/waglo-private/music-metadata/commit/4fb8778f94f11eae47cdf00f81da480e4de475e4) Maintenance release: the test helper no longer needs the `make-asynchronous` dev dependency, and CI installs and passes on Node.js 22, 24 and 26. No change to the library code. — Thanks Robin Millette!
+
 ## 13.1.2 — 2026-11-28
 
 ### Patch changes
