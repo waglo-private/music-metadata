@@ -13,8 +13,8 @@ Use the version pinned in `package.json` and the settings in `biome.jsonc`.
 - Let Biome organize imports and exports; keep type-only imports marked with `type`.
 - Use braces for control-flow statements, shorthand array types (`T[]`), and `node:` imports for Node.js built-ins.
 
-Run `yarn lint:ts:fix` to format code, organize imports, and apply safe lint fixes.
-Run `yarn lint:ts` to check the result; CI runs this same check.
+Run `nub run lint:ts:fix` to format code, organize imports, and apply safe lint fixes.
+Run `nub run lint:ts` to check the result; CI runs this same check.
 Some rules, including missing braces, require manual changes or a reviewed rule-specific unsafe fix.
 Do not apply all unsafe fixes indiscriminately.
 
@@ -72,16 +72,16 @@ PR descriptions should state which issue is resolved. Leave test validation deta
 
 ## Checks
 
-Run `yarn compile:dev` to compile the source, tests, and documentation generator.
-Run `yarn test` for the test suite and `yarn lint:md` for Markdown linting.
+Run `nub run compile:dev` to compile the source, tests, and documentation generator.
+Run `nub run test` for the test suite and `nub run lint:md` for Markdown linting.
 
-Run `yarn build:test` for a clean development build of the source and tests, preserving documentation generator outputs.
-Run `yarn test:compiled` to test an existing build without cleaning or recompiling it. CI uses this command to test
+Run `nub run build:test` for a clean development build of the source and tests, preserving documentation generator outputs.
+Run `nub run test:compiled` to test an existing build without cleaning or recompiling it. CI uses this command to test
 the downloaded build artifacts on each runtime.
 
-Run `yarn test-coverage` for a clean development build followed by coverage, or `yarn test-coverage:compiled` to collect coverage from an existing development build.
+Run `nub run test-coverage` for a clean development build followed by coverage, or `nub run test-coverage:compiled` to collect coverage from an existing development build.
 
-Run `yarn test:watch` to rebuild and rerun tests after changing TypeScript sources or compiler configuration.
+Run `nub run test:watch` to rebuild and rerun tests after changing TypeScript sources or compiler configuration.
 Each run cleans generated library and test files before compilation so deleted or renamed tests do not leave stale
 JavaScript behind. Documentation generator outputs are preserved.
 Generated JavaScript and declaration files do not trigger a rebuild.

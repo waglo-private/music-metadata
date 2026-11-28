@@ -18,8 +18,4 @@ test/samples/flac/zeroes.flac
 .idea
 *.iml
 
-# Yarn:
-.pnp.*
-.yarn
-yarn-error.log
 package-lock
