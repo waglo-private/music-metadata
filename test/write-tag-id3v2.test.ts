@@ -1024,3 +1024,25 @@ it.each([{ movementNumber: 2 }, { movementTotal: 5 }, { movementNumber: 2, movem
     expect(removed.common.movementTotal).toBeUndefined();
   }
 );
+
+describe('TXXX:ARTISTS', () => {
+  it('writes the description Picard reads and replaces an older TXXX:Artists', async () => {
+    const source = tag(Buffer.concat(makeFrames('TXXX:Artists', ['Old']).map(frame => encodeFrame(frame))));
+    for (const input of [source, payload]) {
+      const output = await updateBuffer(input, { artists: ['A', 'B'] });
+      const metadata = await parseBuffer(output);
+      expect(metadata.native['ID3v2.4']?.filter(frame => frame.id.toUpperCase() === 'TXXX:ARTISTS')).toEqual([
+        { id: 'TXXX:ARTISTS', value: 'A' },
+        { id: 'TXXX:ARTISTS', value: 'B' }
+      ]);
+      expect(metadata.common.artists).toEqual(['A', 'B']);
+    }
+  });
+
+  it('still reads both spellings', async () => {
+    for (const key of ['TXXX:Artists', 'TXXX:ARTISTS']) {
+      const source = tag(Buffer.concat(makeFrames(key, ['A', 'B']).map(frame => encodeFrame(frame))));
+      expect((await parseBuffer(source)).common.artists).toEqual(['A', 'B']);
+    }
+  });
+});

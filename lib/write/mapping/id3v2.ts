@@ -10,7 +10,7 @@ import { COMMON_FIELDS, commonText, EXTRA_COMMON_FIELDS, structuredText } from '
 const textFields = {
   title: 'TIT2',
   artist: 'TPE1',
-  artists: 'TXXX:Artists',
+  artists: 'TXXX:ARTISTS', // Picard's spelling; readers compare TXXX descriptions case-sensitively
   albumArtist: 'TPE2',
   albumArtists: 'TXXX:ALBUMARTISTS',
   album: 'TALB',
