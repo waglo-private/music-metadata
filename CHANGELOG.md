@@ -1,5 +1,11 @@
 # @waglo-private/music-metadata
 
+## 13.1.1 — 2026-11-28
+
+### Patch changes
+
+- [c372d2ec](https://github.com/waglo-private/music-metadata/commit/c372d2ecf7e2caddb904268561e82b51ce1b39b5) The README shipped in the package now matches the fork: its examples import `@waglo-private/music-metadata` and the installation section explains the private registry. The `package.json` scripts run on nub instead of Yarn. No change to the library code. — Thanks Robin Millette!
+
 ## 13.1.0 — 2026-11-28
 
 ### Minor changes
