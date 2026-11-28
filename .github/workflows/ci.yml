@@ -143,6 +143,8 @@ jobs:
         run: nub run test-coverage:compiled
 
       - name: Upload coverage to Codecov
+        # Codecov only knows the upstream repository: elsewhere the upload is refused.
+        if: github.repository == 'Borewit/music-metadata'
         uses: codecov/codecov-action@v7
         with:
           files: ./coverage/lcov.info
