@@ -19,9 +19,62 @@ export function syncSafe(data: Uint8Array, offset: number): number {
   return UINT32SYNCSAFE.get(data, offset);
 }
 
-export function encodeFrame(frame: Frame): Uint8Array {
+/** The tag versions that can be written; frames in memory always use the v2.4 flag layout. */
+export type Id3Version = 3 | 4;
+
+/**
+ * Frames that only exist in ID3v2.4. TSOA, TSOP and TSOT are left out on purpose: they are
+ * written to v2.3 tags by Picard, TagLib and iTunes, and read there by everyone.
+ */
+const V24_ONLY_FRAMES = new Set([
+  'ASPI',
+  'EQU2',
+  'RVA2',
+  'SEEK',
+  'SIGN',
+  'TDEN',
+  'TDOR',
+  'TDRC',
+  'TDRL',
+  'TDTG',
+  'TIPL',
+  'TMCL',
+  'TMOO',
+  'TPRO',
+  'TSST'
+]);
+
+/** Convert v2.3 frame flags (%abc00000 %ijk00000) to the v2.4 layout used in memory. */
+export function frameFlagsFromV23(flags: number): number {
+  if ((flags & ~0xe0e0) !== 0) {
+    throw new InvalidFileError('Reserved ID3 frame flags');
+  }
+  return (
+    ((flags & 0xe000) >> 1) | // status flags
+    (flags & 0x80 ? 0x08 : 0) | // compression
+    (flags & 0x40 ? 0x04 : 0) | // encryption
+    (flags & 0x20 ? 0x40 : 0) // grouping identity
+  );
+}
+
+function frameFlagsToV23(frame: Frame): number {
+  const { flags } = frame;
+  if (flags & 3) {
+    throw new UnsupportedFeatureError(`Cannot write ${frame.id} with ID3v2.4 frame flags into an ID3v2.3 tag`);
+  }
+  return ((flags & 0x7000) << 1) | (flags & 0x08 ? 0x80 : 0) | (flags & 0x04 ? 0x40 : 0) | (flags & 0x40 ? 0x20 : 0);
+}
+
+export function encodeFrame(frame: Frame, version: Id3Version = 4): Uint8Array {
   const writer = new TokenWriter(10 + frame.data.length);
   writer.writeBuffer(textEncode(frame.id, 'latin1'));
+  if (version === 3) {
+    // v2.3 frame sizes are plain 32-bit integers.
+    writer.writeToken(UINT32_BE, frame.data.length);
+    writer.writeToken(UINT16_BE, frameFlagsToV23(frame));
+    writer.writeBuffer(frame.data);
+    return writer.toUint8Array();
+  }
   writer.writeToken(UINT32SYNCSAFE, frame.data.length);
   writer.writeToken(UINT16_BE, frame.flags);
   writer.writeBuffer(frame.data);
@@ -82,10 +135,58 @@ function join(...parts: Uint8Array[]): Uint8Array {
   return writer.toUint8Array();
 }
 const zero = Uint8Array.of(0);
-const encoding = Uint8Array.of(3);
 
-/** Encode supported native frame shapes, or accept an explicit raw frame body. */
-export function makeFrames(key: string, value: unknown): Frame[] {
+/** One text encoding of a frame: its marker byte, its string terminator and its encoder. */
+interface TextCodec {
+  marker: Uint8Array;
+  zero: Uint8Array;
+  encode(value: unknown): Uint8Array;
+}
+
+const utf8Codec: TextCodec = { marker: Uint8Array.of(3), zero, encode: utf8 };
+const latinCodec: TextCodec = {
+  marker: zero,
+  zero,
+  encode: value => {
+    utf8(value); // Validate the type and the absence of NUL.
+    return latin(value);
+  }
+};
+/** UTF-16 with a byte-order mark on every string, the only Unicode encoding of ID3v2.3. */
+const utf16Codec: TextCodec = {
+  marker: Uint8Array.of(1),
+  zero: Uint8Array.of(0, 0),
+  encode: value => {
+    utf8(value);
+    const text = value as string;
+    const bytes = new Uint8Array(2 + text.length * 2);
+    bytes.set([0xff, 0xfe]);
+    for (let i = 0; i < text.length; i++) {
+      const unit = text.charCodeAt(i);
+      bytes[2 + i * 2] = unit & 0xff;
+      bytes[3 + i * 2] = unit >> 8;
+    }
+    return bytes;
+  }
+};
+
+/** UTF-8 in v2.4; in v2.3 Latin-1 when every string of the frame fits, UTF-16 otherwise. */
+function codecFor(version: Id3Version, ...strings: unknown[]): TextCodec {
+  if (version === 4) {
+    return utf8Codec;
+  }
+  const isLatin = strings.every(
+    s => typeof s !== 'string' || [...s].every(c => c.charCodeAt(0) <= 255 && c.length === 1)
+  );
+  return isLatin ? latinCodec : utf16Codec;
+}
+
+/**
+ * Encode supported native frame shapes, or accept an explicit raw frame body.
+ * For an ID3v2.3 tag, text is Latin-1 or UTF-16 and several values of a text frame are
+ * joined with "/" (a v2.3 text frame holds one value; this is what Picard writes).
+ */
+export function makeFrames(key: string, value: unknown, version: Id3Version = 4): Frame[] {
   const [id, ...descriptionParts] = key.split(':');
   if (!id || !/^[A-Z0-9]{4}$/.test(id)) {
     throw new InvalidPatchError(`Invalid ID3 frame ID: ${key}`);
@@ -97,15 +198,28 @@ export function makeFrames(key: string, value: unknown): Frame[] {
   if (value === null || (Array.isArray(value) && value.length === 0)) {
     return [];
   }
+  if (version === 3 && V24_ONLY_FRAMES.has(id)) {
+    throw new UnsupportedFeatureError(`${id} only exists in ID3v2.4 and cannot be written into an ID3v2.3 tag`);
+  }
   if (value instanceof Uint8Array) {
     return [{ id, flags: 0, data: value }];
   }
   const values = Array.isArray(value) ? value : [value];
   if (id.startsWith('T') && id !== 'TIPL' && id !== 'TMCL') {
-    const strings = values.map(utf8);
-    const payload = join(...strings.flatMap((s, i) => (i ? [zero, s] : [s])));
+    values.forEach(utf8); // Validate before joining.
+    const texts = version === 3 && values.length > 1 ? [values.join('/')] : values;
+    const codec = codecFor(version, description, ...texts);
+    const strings = texts.map(codec.encode);
+    const payload = join(...strings.flatMap((s, i) => (i ? [codec.zero, s] : [s])));
     return [
-      { id, flags: 0, data: id === 'TXXX' ? join(encoding, utf8(description), zero, payload) : join(encoding, payload) }
+      {
+        id,
+        flags: 0,
+        data:
+          id === 'TXXX'
+            ? join(codec.marker, codec.encode(description), codec.zero, payload)
+            : join(codec.marker, payload)
+      }
     ];
   }
   return values.map(value => {
@@ -126,16 +240,16 @@ export function makeFrames(key: string, value: unknown): Frame[] {
           throw new InvalidPatchError('APIC requires picture data');
         }
         const format = normalizePictureMimeType(String(object.format));
-        const description = utf8(object.description ?? '');
+        const text = object.description ?? '';
         // Some Windows thumbnail readers reject UTF-8 APIC frames with an empty description.
-        const pictureEncoding = description.length === 0 ? zero : encoding;
+        const codec = text === '' ? latinCodec : codecFor(version, text);
         data = join(
-          pictureEncoding,
+          codec.marker,
           latin(format),
           zero,
           Uint8Array.of(pictureTypeToNumber(object.type as string | undefined)),
-          description,
-          zero,
+          codec.encode(text),
+          codec.zero,
           object.data
         );
         break;
@@ -149,7 +263,9 @@ export function makeFrames(key: string, value: unknown): Frame[] {
         if (typeof language !== 'string' || !/^[a-zA-Z]{3}$/.test(language)) {
           throw new InvalidPatchError('Invalid ID3 language');
         }
-        data = join(encoding, latin(language), utf8(object.descriptor ?? ''), zero, utf8(object.text));
+        const descriptor = object.descriptor ?? '';
+        const codec = codecFor(version, descriptor, object.text);
+        data = join(codec.marker, latin(language), codec.encode(descriptor), codec.zero, codec.encode(object.text));
         break;
       }
       case 'SYLT': {
@@ -167,12 +283,14 @@ export function makeFrames(key: string, value: unknown): Frame[] {
         ) {
           throw new InvalidPatchError('Invalid synchronized lyrics');
         }
+        const descriptor = object.descriptor ?? '';
+        const codec = codecFor(version, descriptor, ...object.syncText.map(line => line?.text));
         const parts = [
-          encoding,
+          codec.marker,
           latin(language),
           Uint8Array.of(Number(format), Number(contentType)),
-          utf8(object.descriptor ?? ''),
-          zero
+          codec.encode(descriptor),
+          codec.zero
         ];
         for (const line of object.syncText) {
           if (!Number.isInteger(line.timestamp) || line.timestamp < 0 || line.timestamp > 0xffffffff) {
@@ -180,7 +298,7 @@ export function makeFrames(key: string, value: unknown): Frame[] {
           }
           const timestamp = new Uint8Array(4);
           UINT32_BE.put(timestamp, 0, line.timestamp);
-          parts.push(utf8(line.text), zero, timestamp);
+          parts.push(codec.encode(line.text), codec.zero, timestamp);
         }
         data = join(...parts);
         break;
@@ -203,9 +321,11 @@ export function makeFrames(key: string, value: unknown): Frame[] {
         data = Uint8Array.of(0, ...(String(value) === '1' ? [] : [48]));
         break;
       case 'MVNM':
-      case 'MVIN':
-        data = join(encoding, utf8(value));
+      case 'MVIN': {
+        const codec = codecFor(version, value);
+        data = join(codec.marker, codec.encode(value));
         break;
+      }
       case 'UFID': {
         if (!object || !(object.identifier instanceof Uint8Array) || object.identifier.length > 64) {
           throw new InvalidPatchError('UFID requires at most 64 identifier bytes');
@@ -240,14 +360,19 @@ export function makeFrames(key: string, value: unknown): Frame[] {
             pairs.push(utf8(role), zero, utf8(person), zero);
           }
         }
-        data = join(encoding, ...pairs);
+        data = join(utf8Codec.marker, ...pairs);
         break;
       }
       default:
         if (!id.startsWith('W')) {
           throw new UnsupportedFeatureError(`Writing ${id} requires a raw Uint8Array body`);
         }
-        data = id === 'WXXX' ? join(encoding, utf8(description), zero, latin(value)) : latin(value);
+        if (id === 'WXXX') {
+          const codec = codecFor(version, description);
+          data = join(codec.marker, codec.encode(description), codec.zero, latin(value));
+        } else {
+          data = latin(value);
+        }
     }
     return { id, flags: 0, data };
   });

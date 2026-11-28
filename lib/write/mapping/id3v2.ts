@@ -3,7 +3,7 @@ import { InvalidFileError, InvalidPatchError, UnsupportedFeatureError } from '..
 import { normalizeLyrics } from '../core/lyrics.js';
 import { normalizeComments, normalizeNumberPair, textValues, validatePictures } from '../core/patch.js';
 import type { TagPatch } from '../core/types.js';
-import { decodeFrameData, decodeText, type Frame, makeFrames } from '../id3v2/frames.js';
+import { decodeFrameData, decodeText, type Frame, type Id3Version, makeFrames } from '../id3v2/frames.js';
 import type { InternalPatch } from './common.js';
 import { COMMON_FIELDS, commonText, EXTRA_COMMON_FIELDS, structuredText } from './common.js';
 
@@ -86,7 +86,8 @@ function ratingFrames(frames: Frame[], ratings: NonNullable<TagPatch['rating']>)
 export function applyId3Patch(
   frames: Frame[],
   patch: InternalPatch,
-  replace: (key: string, value: unknown) => void
+  replace: (key: string, value: unknown) => void,
+  version: Id3Version = 4
 ): void {
   for (const key of EXTRA_COMMON_FIELDS) {
     if (patch[key] !== undefined) {
@@ -227,11 +228,15 @@ export function applyId3Patch(
       }
       if (isCddbComment(frame)) {
         const comments = values?.length
-          ? makeFrames('COMM', {
-              language: textDecode(decodeFrameData(frame).subarray(1, 4), 'latin1'),
-              descriptor: 'iTunes_CDDB_1',
-              text: values[0]
-            })
+          ? makeFrames(
+              'COMM',
+              {
+                language: textDecode(decodeFrameData(frame).subarray(1, 4), 'latin1'),
+                descriptor: 'iTunes_CDDB_1',
+                text: values[0]
+              },
+              version
+            )
           : [];
         frames.splice(i, 1, ...comments);
       }

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { TagPatch } from '../lib/index.js';
-import { MediaFile, parseBuffer, parseFile, updateBuffer, updateFile } from '../lib/index.js';
+import { MediaFile, parseBuffer, parseFile, UnsupportedFeatureError, updateBuffer, updateFile } from '../lib/index.js';
 import { UINT32SYNCSAFE } from '../lib/tokens/id3v2.js';
 import { encodeFrame, type Frame, makeFrames, syncSafe } from '../lib/write/id3v2/frames.js';
 
@@ -291,11 +291,9 @@ describe('ID3v2.4 metadata transfer', () => {
       source[5] = flag;
       await expect(updateBuffer(source, {})).rejects.toThrow('flags');
     }
-    for (const version of [2, 3]) {
-      const source = Buffer.from(input);
-      source[3] = version;
-      await expect(updateBuffer(source, {})).rejects.toThrow('Only ID3v2.4');
-    }
+    const legacy = Buffer.from(input);
+    legacy[3] = 2;
+    await expect(updateBuffer(legacy, {})).rejects.toThrow('Only ID3v2.3 and ID3v2.4');
     const bad = Buffer.from(input);
     bad[6] = 128;
     await expect(updateBuffer(bad, {})).rejects.toThrow('sync-safe');
@@ -390,10 +388,6 @@ describe('explicit ID3 replacement', () => {
           { id: 'TALB', value: 'Original album' }
         ])
       );
-      // Replacement is explicit; ordinary updates must not silently discard fields.
-      await expect(updateFile(target, { title: 'Updated title' })).rejects.toThrow('Only ID3v2.4');
-      expect(await readFile(target)).toEqual(source);
-
       file.metadata.common.title = 'Updated title — 新标题';
       const result = await file.save({ replaceId3: true });
       expect(result.format).toBe('mp3');
@@ -857,8 +851,6 @@ describe('ADTS AAC ID3v2.4 writing', () => {
       expect(before.format.tagTypes).toEqual(['ID3v2.3', 'ID3v1']);
       expect(legacy.subarray(-128, -125).toString('ascii')).toBe('TAG');
       expect(before.common.title).toBe('Legacy AAC title');
-      await expect(updateFile(target, { title: 'New title' })).rejects.toThrow('Only ID3v2.4');
-      expect(await readFile(target)).toEqual(legacy);
       file.metadata.common.title = 'New title';
       const result = await file.save({ atomic, replaceId3: true });
       expect(result.format).toBe('aac');
@@ -1024,6 +1016,184 @@ it.each([{ movementNumber: 2 }, { movementTotal: 5 }, { movementNumber: 2, movem
     expect(removed.common.movementTotal).toBeUndefined();
   }
 );
+
+describe('ID3v2.3 in-place updates', () => {
+  const utf16 = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+  /** A v2.3 frame: plain 32-bit size, v2.3 flag bits. */
+  function frame23(id: string, body: Uint8Array, flags = 0): Buffer {
+    const header = Buffer.alloc(10);
+    header.write(id, 0, 'ascii');
+    header.writeUInt32BE(body.length, 4);
+    header.writeUInt16BE(flags, 8);
+    return Buffer.concat([header, body]);
+  }
+  function tag23(body: Uint8Array, flags = 0): Buffer {
+    const header = Buffer.from([73, 68, 51, 3, 0, flags, 0, 0, 0, 0]);
+    UINT32SYNCSAFE.put(header, 6, body.length);
+    return Buffer.concat([header, body, payload]);
+  }
+  /** Split a written v2.3 tag into its complete frames (header included). */
+  function frames23(data: Uint8Array): { id: string; bytes: Buffer }[] {
+    const buffer = Buffer.from(data);
+    const end = 10 + syncSafe(buffer, 6);
+    const frames: { id: string; bytes: Buffer }[] = [];
+    for (let offset = 10; offset + 10 <= end && buffer[offset] !== 0; ) {
+      const length = 10 + buffer.readUInt32BE(offset + 4);
+      frames.push({
+        id: buffer.toString('latin1', offset, offset + 4),
+        bytes: buffer.subarray(offset, offset + length)
+      });
+      offset += length;
+    }
+    return frames;
+  }
+  const unsynchronise = (data: Uint8Array) =>
+    Buffer.from(
+      [...data].flatMap((byte, index) =>
+        byte === 0xff && (index === data.length - 1 || data[index + 1] === 0 || data[index + 1] >= 0xe0)
+          ? [byte, 0]
+          : [byte]
+      )
+    );
+
+  // Over 127 bytes, so that a plain size differs from a sync-safe one.
+  const title = frame23('TIT2', Buffer.concat([Buffer.from([1]), utf16('旧标题 '.repeat(40))]));
+  const oldArtist = frame23('TPE1', Buffer.from('\0Old artist', 'latin1'));
+  // Binary data with false syncs, and the v2.3 "file alter preservation" flag.
+  const binary = frame23(
+    'PRIV',
+    Buffer.concat([Buffer.from('owner\0'), Buffer.from([0xff, 0xe0, 0xff, 0, 0xff])]),
+    0x4000
+  );
+  const oldArtists = frame23('TXXX', Buffer.from('\0Artists\0Old artist', 'latin1'));
+  const album = frame23('TALB', Buffer.from('\0Original album', 'latin1'));
+  const ids = ['87c5dedd-371d-4a53-9f7f-80522fb7f3cb', '11111111-2222-4333-8444-555555555555'];
+  const patch = { artist: 'Björk feat. 坂本龍一', artists: ['Björk', '坂本龍一'], mbArtistId: ids };
+
+  it('keeps the tag ID3v2.3, the untouched frames byte-identical and the frame order', async () => {
+    const source = tag23(Buffer.concat([title, oldArtist, binary, oldArtists, album, Buffer.alloc(33)]));
+    const output = await updateBuffer(source, patch);
+    expect([...output.subarray(0, 6)]).toEqual([73, 68, 51, 3, 0, 0]);
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+    const frames = frames23(output);
+    expect(frames.map(frame => frame.id)).toEqual(['TIT2', 'TPE1', 'PRIV', 'TXXX', 'TALB', 'TXXX']);
+    expect(frames[0].bytes).toEqual(title);
+    expect(frames[2].bytes).toEqual(binary);
+    expect(frames[4].bytes).toEqual(album);
+    // UTF-16 with a byte-order mark; several values are one value joined with "/".
+    expect(frames[1].bytes).toEqual(frame23('TPE1', Buffer.concat([Buffer.from([1]), utf16(patch.artist)])));
+    expect(frames[3].bytes).toEqual(
+      frame23('TXXX', Buffer.concat([Buffer.from([1]), utf16('ARTISTS'), Buffer.alloc(2), utf16('Björk/坂本龍一')]))
+    );
+    // Latin-1 when every character fits.
+    expect(frames[5].bytes).toEqual(
+      frame23('TXXX', Buffer.from(`\0MusicBrainz Artist Id\0${ids.join('/')}`, 'latin1'))
+    );
+    const metadata = await parseBuffer(output);
+    expect(metadata.format.tagTypes).toEqual(['ID3v2.3']);
+    expect(metadata.common.artist).toBe(patch.artist);
+    expect(metadata.common.artists).toEqual(patch.artists);
+    expect(metadata.common.mbArtistId).toEqual(ids);
+    expect(metadata.common.album).toBe('Original album');
+  });
+
+  it('is idempotent', async () => {
+    const once = await updateBuffer(tag23(Buffer.concat([title, oldArtist, binary])), patch);
+    expect(Buffer.from(await updateBuffer(once, patch))).toEqual(Buffer.from(once));
+  });
+
+  it('writes Latin-1 text with encoding byte 0', async () => {
+    const output = await updateBuffer(tag23(oldArtist), { artist: 'Björk' });
+    expect(frames23(output).map(frame => frame.bytes)).toEqual([frame23('TPE1', Buffer.from('\0Björk', 'latin1'))]);
+  });
+
+  it('never writes UTF-8 text', async () => {
+    const output = await updateBuffer(tag23(oldArtist), {
+      title: '音楽',
+      comments: [{ descriptor: '説明', text: 'コメント' }, { text: 'plain' }],
+      lyrics: '歌詞',
+      picture: [{ format: 'image/png', type: 'Cover (front)', description: '表紙', data: Buffer.from('image') }],
+      native: { 'WXXX:サイト': 'https://example.org/' }
+    });
+    for (const frame of frames23(output)) {
+      if (!['TPE1', 'TIT2', 'COMM', 'USLT', 'APIC', 'WXXX'].includes(frame.id)) {
+        throw new Error(`Unexpected frame ${frame.id}`);
+      }
+      expect(frame.bytes[10], frame.id).toBeLessThan(2);
+    }
+    const metadata = await parseBuffer(output);
+    expect(metadata.format.tagTypes).toEqual(['ID3v2.3']);
+    expect(metadata.common.title).toBe('音楽');
+    expect(metadata.common.comments).toEqual([
+      { language: 'eng', descriptor: '説明', text: 'コメント' },
+      { language: 'eng', descriptor: '', text: 'plain' }
+    ]);
+    expect(metadata.common.lyrics?.[0]?.text).toBe('歌詞');
+    expect(metadata.common.picture?.[0]).toMatchObject({ format: 'image/png', description: '表紙' });
+    expect(Buffer.from(metadata.common.picture![0].data)).toEqual(Buffer.from('image'));
+  });
+
+  it('undoes tag-level unsynchronisation and writes the tag back without it', async () => {
+    const body = Buffer.concat([title, binary, oldArtist]);
+    const unsynchronised = unsynchronise(body);
+    expect(unsynchronised.length).toBeGreaterThan(body.length);
+    const output = await updateBuffer(tag23(unsynchronised, 0x80), { artist: 'New artist' });
+    expect([...output.subarray(0, 6)]).toEqual([73, 68, 51, 3, 0, 0]);
+    expect(frames23(output).map(frame => frame.bytes)).toEqual([
+      title,
+      binary,
+      frame23('TPE1', Buffer.from('\0New artist', 'latin1'))
+    ]);
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+  });
+
+  it('refuses frames that only exist in ID3v2.4, naming the frame', async () => {
+    const dated = frame23('TDRC', Buffer.from('\x002001', 'latin1'));
+    const source = tag23(Buffer.concat([oldArtist, dated]));
+    await expect(updateBuffer(source, { date: '2020-01-02' })).rejects.toThrow(UnsupportedFeatureError);
+    await expect(updateBuffer(source, { date: '2020-01-02' })).rejects.toThrow('TDRC only exists in ID3v2.4');
+    await expect(updateBuffer(source, { producers: ['P'] })).rejects.toThrow('TIPL only exists in ID3v2.4');
+    await expect(updateBuffer(source, { native: { TMOO: 'calm' } })).rejects.toThrow('TMOO only exists in ID3v2.4');
+    // One that is already there is preserved when untouched, and can be removed.
+    expect(frames23(await updateBuffer(source, { artist: 'A' })).map(frame => frame.bytes)).toEqual([
+      frame23('TPE1', Buffer.from('\0A', 'latin1')),
+      dated
+    ]);
+    expect(frames23(await updateBuffer(source, { native: { TDRC: null } })).map(frame => frame.id)).toEqual(['TPE1']);
+  });
+
+  it('reads frame flags with their ID3v2.3 meaning', async () => {
+    // 0x8000 (tag alter preservation) is a reserved bit in ID3v2.4.
+    const flagged = frame23('TXXX', Buffer.from('\0ARTISTS\0Old', 'latin1'), 0x8000);
+    const replaced = frames23(await updateBuffer(tag23(flagged), { artists: ['A', 'B'] }));
+    expect(replaced.map(frame => frame.bytes)).toEqual([frame23('TXXX', Buffer.from('\0ARTISTS\0A/B', 'latin1'))]);
+    // 0x0080 is compression in ID3v2.3: the frame cannot be identified, but is preserved when untouched.
+    const compressed = frame23('TXXX', Buffer.from([0, 0, 0, 9, 1, 2, 3]), 0x0080);
+    await expect(updateBuffer(tag23(compressed), { artists: ['A'] })).rejects.toThrow('flagged TXXX');
+    expect(frames23(await updateBuffer(tag23(compressed), { title: 'T' }))[0].bytes).toEqual(compressed);
+    // 0x0002 is unsynchronisation in ID3v2.4, and reserved in ID3v2.3.
+    const reserved = frame23('TPE1', Buffer.from('\0A', 'latin1'), 0x0002);
+    await expect(updateBuffer(tag23(reserved), { title: 'T' })).rejects.toThrow('Reserved ID3 frame flags');
+  });
+
+  it('refuses an extended header', async () => {
+    await expect(updateBuffer(tag23(oldArtist, 0x40), { title: 'T' })).rejects.toThrow('extended headers');
+  });
+
+  it('updates a file in place', async () => {
+    const source = tag23(Buffer.concat([title, oldArtist]));
+    await withCopy(async target => {
+      await writeFile(target, source);
+      const result = await updateFile(target, patch);
+      expect(result.format).toBe('mp3');
+      const once = await readFile(target);
+      expect(once[3]).toBe(3);
+      expect((await parseFile(target)).common.artists).toEqual(patch.artists);
+      await updateFile(target, patch);
+      expect(await readFile(target)).toEqual(once);
+    });
+  });
+});
 
 describe('TXXX:ARTISTS', () => {
   it('writes the description Picard reads and replaces an older TXXX:Artists', async () => {
