@@ -54,9 +54,6 @@ importers:
       del-cli:
         specifier: ^8.0.1
         version: 8.0.1
-      make-asynchronous:
-        specifier: ^2.1.0
-        version: 2.1.0
       mime:
         specifier: ^4.1.2
         version: 4.1.2
@@ -1094,10 +1091,6 @@ packages:
   magicast@0.5.5:
     resolution: {integrity: sha512-UicdXN8zQ3JHlxVq+28afMXPr1z7WNY6+7EJnzTdQWkTAlMLF5fNCCKxJHBQwGaNGR11581EiQmQzx73+MvszA==}
 
-  make-asynchronous@2.1.0:
-    resolution: {integrity: sha512-GUKWKLC2e9oxcAlQpQuhbmM6GSJA+T20WDo3uGIgzweO4VIT24ymqlp1hTpEQcypPnMxz3DhJnd7V6mjZ+k42Q==}
-    engines: {node: '>=22.15.0'}
-
   markdown-extensions@2.0.0:
     resolution: {integrity: sha512-o5vL7aDWatOTX8LzaS1WMoaoxIiLRQJuIKKe2wAw6IeULDHaqbiqiggmx+pKvZDb1Sj+pE46Sn1T7lCqfFtg1Q==}
     engines: {node: '>=16'}
@@ -1519,10 +1512,6 @@ packages:
     resolution: {integrity: sha512-VL+lNrEoIXww1coLPOmiEmK/0sGigko5COxI09KzHc2VJXJsQ37UaQ+8quuxjDeA7+KnLGTWRyOXSLLR2Wb4jw==}
     engines: {node: '>=12'}
 
-  tagged-tag@1.0.0:
-    resolution: {integrity: sha512-yEFYrVhod+hdNyx7g5Bnkkb0G6si8HJurOoOEgC8B/O0uXLHlaey/65KRv6cuWBNhBgHKAROVpc7QyYqE5gFng==}
-    engines: {node: '>=20'}
-
   text-table@0.2.0:
     resolution: {integrity: sha512-N+8UisAXDGk8PFXP4HAzVR9nbfmVJ3zYLAWiTIoqC5v5isinhr+r5uaO8+7r3BMfuNIufIsA7RdpVgacC2cSpw==}
 
@@ -1565,10 +1554,6 @@ packages:
   type-fest@3.13.1:
     resolution: {integrity: sha512-tLq3bSNx+xSpwvAJnzrK0Ep5CLNWjvFTOp71URMaAEWBfRb9nnJiBoUe0tF8bI4ZFO3omgBR6NvnbzVUT3Ly4g==}
     engines: {node: '>=14.16'}
-
-  type-fest@5.10.0:
-    resolution: {integrity: sha512-NoSdpq/WEiAg5sjmBkmV/hfxv6HJH4NqPNrqjtSO5CwRmpsDfaf4begxW34KdJykH/l1yHtwBWQkCRdoXO8mPA==}
-    engines: {node: '>=20'}
 
   typescript@7.0.2:
     resolution: {integrity: sha512-8FYau96o3NKOhbjKi/qNvG/W5jhzxkbdm5sj9AbZ/5T5sWqn3hJgLfGx27sRKZWTvyzCP8dLRBTf5tBTSRVUNA==}
@@ -2542,10 +2527,6 @@ snapshots:
       '@babel/types': 7.29.15
       source-map-js: 1.2.4
 
-  make-asynchronous@2.1.0:
-    dependencies:
-      type-fest: 5.10.0
-
   markdown-extensions@2.0.0: {}
 
   mdast-comment-marker@3.0.0(supports-color@5.5.0):
@@ -3173,8 +3154,6 @@ snapshots:
 
   supports-color@9.4.0: {}
 
-  tagged-tag@1.0.0: {}
-
   text-table@0.2.0: {}
 
   tinybench@6.2.5: {}
@@ -3209,10 +3188,6 @@ snapshots:
       fsevents: 2.3.3
 
   type-fest@3.13.1: {}
-
-  type-fest@5.10.0:
-    dependencies:
-      tagged-tag: 1.0.0
 
   typescript@7.0.2:
     optionalDependencies:

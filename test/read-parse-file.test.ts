@@ -91,7 +91,7 @@ describe('parseFile filesystem objects', () => {
           path.join(samplePath, 'flac/flac.flac'),
           replaceBeforeOpen
         ],
-        { timeout: 5000, baseUrl: import.meta.url }
+        { timeout: 5000 }
       );
     });
   }

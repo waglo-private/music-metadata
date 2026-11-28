@@ -1475,7 +1475,7 @@ describe('Parse MPEG-4', () => {
             );
           },
           [new URL('../lib/index.js', import.meta.url).href],
-          { timeout: 10000, baseUrl: import.meta.url }
+          { timeout: 10000 }
         );
       });
 
@@ -2395,7 +2395,7 @@ describe('Parse MPEG-4', () => {
             }
           },
           [new URL('../lib/index.js', import.meta.url).href],
-          { timeout: 30000, baseUrl: import.meta.url }
+          { timeout: 30000 }
         );
       });
 
