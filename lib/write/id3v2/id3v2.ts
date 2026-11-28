@@ -95,6 +95,36 @@ function validateAudioHeader(audio: Uint8Array, audioLength: number): 'mp3' | 'a
   return 'mp3';
 }
 
+/**
+ * ID3v2.3 has no TDRC or TDOR: a recording date is TYER (year), TDAT (DDMM) and TIME (HHMM), and
+ * an original date is TORY (year). A year and month alone keep the year only, since v2.3 has no
+ * frame for a month without its day.
+ */
+function v23DateFrames(key: 'TDRC' | 'TDOR', value: unknown): [string, string | null][] {
+  const text = Array.isArray(value) ? value[0] : value;
+  let year: string | null = null;
+  let dayMonth: string | null = null;
+  let time: string | null = null;
+  if (text !== null && text !== undefined) {
+    const match = /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[T ](\d{2}):(\d{2})(?::\d{2})?)?)?)?$/.exec(String(text));
+    if (!match) {
+      throw new InvalidPatchError(
+        `${key} needs a date such as 2014, 2014-03-09 or 2014-03-09T21:05 for an ID3v2.3 tag`
+      );
+    }
+    year = match[1];
+    dayMonth = match[3] ? `${match[3]}${match[2]}` : null;
+    time = match[4] ? `${match[4]}${match[5]}` : null;
+  }
+  return key === 'TDOR'
+    ? [['TORY', year]]
+    : [
+        ['TYER', year],
+        ['TDAT', dayMonth],
+        ['TIME', time]
+      ];
+}
+
 export async function buildId3Update(
   source: ByteSource,
   patch: InternalPatch,
@@ -217,6 +247,13 @@ export async function buildId3Update(
     ? 'wav'
     : validateAudioHeader(await source.read(audioOffset, Math.min(7, audioEnd - audioOffset)), audioEnd - audioOffset);
   const replace = (key: string, value: unknown) => {
+    if (version === 3 && (key === 'TDRC' || key === 'TDOR')) {
+      for (const [frame, text] of v23DateFrames(key, value)) {
+        replace(frame, text);
+      }
+      // A stray v2.4 date frame in the v2.3 tag would win over them when read: it goes.
+      value = null;
+    }
     const [id, ...description] = key.split(':');
     const matches = (frame: Frame) => {
       if (frame.id !== id) {

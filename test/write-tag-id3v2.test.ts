@@ -3,7 +3,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { TagPatch } from '../lib/index.js';
-import { MediaFile, parseBuffer, parseFile, UnsupportedFeatureError, updateBuffer, updateFile } from '../lib/index.js';
+import {
+  InvalidPatchError,
+  MediaFile,
+  parseBuffer,
+  parseFile,
+  UnsupportedFeatureError,
+  updateBuffer,
+  updateFile
+} from '../lib/index.js';
 import { UINT32SYNCSAFE } from '../lib/tokens/id3v2.js';
 import { encodeFrame, type Frame, makeFrames, syncSafe } from '../lib/write/id3v2/frames.js';
 
@@ -1150,8 +1158,8 @@ describe('ID3v2.3 in-place updates', () => {
   it('refuses frames that only exist in ID3v2.4, naming the frame', async () => {
     const dated = frame23('TDRC', Buffer.from('\x002001', 'latin1'));
     const source = tag23(Buffer.concat([oldArtist, dated]));
-    await expect(updateBuffer(source, { date: '2020-01-02' })).rejects.toThrow(UnsupportedFeatureError);
-    await expect(updateBuffer(source, { date: '2020-01-02' })).rejects.toThrow('TDRC only exists in ID3v2.4');
+    await expect(updateBuffer(source, { releaseDate: '2020-01-02' })).rejects.toThrow(UnsupportedFeatureError);
+    await expect(updateBuffer(source, { releaseDate: '2020-01-02' })).rejects.toThrow('TDRL only exists in ID3v2.4');
     await expect(updateBuffer(source, { producers: ['P'] })).rejects.toThrow('TIPL only exists in ID3v2.4');
     await expect(updateBuffer(source, { native: { TMOO: 'calm' } })).rejects.toThrow('TMOO only exists in ID3v2.4');
     // One that is already there is preserved when untouched, and can be removed.
@@ -1160,6 +1168,33 @@ describe('ID3v2.3 in-place updates', () => {
       dated
     ]);
     expect(frames23(await updateBuffer(source, { native: { TDRC: null } })).map(frame => frame.id)).toEqual(['TPE1']);
+  });
+
+  it('writes a date as the ID3v2.3 frames TYER, TDAT and TIME, and an original date as TORY', async () => {
+    const source = tag23(Buffer.concat([title, frame23('TYER', Buffer.from('\x001999', 'latin1'))]));
+    const text = (frames: { id: string; bytes: Buffer }[], id: string) =>
+      frames
+        .find(f => f.id === id)
+        ?.bytes.subarray(11)
+        .toString('latin1');
+
+    const full = await updateBuffer(source, { date: '2014-03-09T21:05', originalDate: '1987-06-01' });
+    expect(full[3]).toBe(3);
+    const frames = frames23(full);
+    expect(frames.map(f => f.id)).toEqual(['TIT2', 'TYER', 'TDAT', 'TIME', 'TORY']);
+    expect(text(frames, 'TYER')).toBe('2014');
+    expect(text(frames, 'TDAT')).toBe('0903');
+    expect(text(frames, 'TIME')).toBe('2105');
+    expect(text(frames, 'TORY')).toBe('1987');
+    expect((await parseBuffer(full)).common.date).toBe('2014-03-09T21:05');
+
+    // A year alone, or a year and month (ID3v2.3 has no frame for a month alone): the day goes.
+    const year = frames23(await updateBuffer(full, { date: '2015-07' }));
+    expect(year.map(f => f.id)).toEqual(['TIT2', 'TYER', 'TORY']);
+    expect(text(year, 'TYER')).toBe('2015');
+
+    expect(frames23(await updateBuffer(full, { date: null })).map(f => f.id)).toEqual(['TIT2', 'TORY']);
+    await expect(updateBuffer(source, { date: 'last spring' })).rejects.toThrow(InvalidPatchError);
   });
 
   it('reads frame flags with their ID3v2.3 meaning', async () => {
