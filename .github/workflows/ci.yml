@@ -110,6 +110,8 @@ jobs:
 
     permissions:
       contents: read
+      # Job-level permissions replace the workflow's: the install still needs to read packages.
+      packages: read
       id-token: write
 
     steps:
