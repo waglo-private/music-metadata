@@ -112,12 +112,32 @@ describe('WAV ID3v2.4 writing', () => {
   });
 
   it('replaces uppercase legacy chunks only with explicit opt-in', async () => {
-    const legacy = Buffer.from([73, 68, 51, 3, 0, 0, 0, 0, 0, 0]);
+    const legacy = Buffer.from([73, 68, 51, 2, 0, 0, 0, 0, 0, 0]);
     const input = wav([chunk('ID3 ', legacy)]);
-    await expect(updateBuffer(input, { title: 'New' })).rejects.toThrow('Only ID3v2.4');
+    await expect(updateBuffer(input, { title: 'New' })).rejects.toThrow('Only ID3v2.3 and ID3v2.4');
     const output = await updateBuffer(input, { title: 'New' }, { replaceId3: true });
     expect(chunks(output).filter(c => c.id.toLowerCase() === 'id3 ')).toHaveLength(1);
     expect((await parseBuffer(output, { mimeType: 'audio/wav' })).common.title).toBe('New');
+  });
+
+  it('updates an ID3v2.3 chunk in place as ID3v2.3', async () => {
+    // TALB, Latin-1, in a v2.3 frame (plain 32-bit size).
+    const album = Buffer.concat([Buffer.from('TALB'), Buffer.from([0, 0, 0, 6, 0, 0, 0]), Buffer.from('Album')]);
+    const legacy = Buffer.concat([Buffer.from([73, 68, 51, 3, 0, 0, 0, 0, 0, album.length]), album]);
+    const input = wav([chunk('ID3 ', legacy)]);
+    const patch = { artist: 'Björk feat. 坂本龍一', artists: ['Björk', '坂本龍一'] };
+    const output = await updateBuffer(input, patch, { padding: 0 });
+    const id3 = chunks(output).filter(c => c.id.toLowerCase() === 'id3 ');
+    expect(id3).toHaveLength(1);
+    expect([...id3[0].data.subarray(0, 6)]).toEqual([73, 68, 51, 3, 0, 0]);
+    expect(id3[0].data.subarray(10, 10 + album.length)).toEqual(album);
+    expect(chunks(output).filter(c => c.id !== 'id3 ')).toEqual(chunks(input).filter(c => c.id !== 'ID3 '));
+    const metadata = await parseBuffer(output, { mimeType: 'audio/wav' });
+    expect(metadata.format.tagTypes).toContain('ID3v2.3');
+    expect(metadata.common.album).toBe('Album');
+    expect(metadata.common.artist).toBe(patch.artist);
+    expect(metadata.common.artists).toEqual(patch.artists);
+    expect(Buffer.from(await updateBuffer(output, patch, { padding: 0 }))).toEqual(Buffer.from(output));
   });
 
   it('supports atomic file writes, backup, dry run and delegated reads', async () => {
