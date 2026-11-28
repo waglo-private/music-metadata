@@ -1,5 +1,11 @@
 # @waglo-private/music-metadata
 
+## 13.1.2 — 2026-11-28
+
+### Patch changes
+
+- [6c468a9a](https://github.com/waglo-private/music-metadata/commit/6c468a9adf31afdc1f07e2454443d3cb0843850e) The `token-types` dependency now requires `^6.2.0`, the version the library is tested with. No change to the library code. — Thanks Robin Millette!
+
 ## 13.1.1 — 2026-11-28
 
 ### Patch changes
