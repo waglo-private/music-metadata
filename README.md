@@ -10,8 +10,8 @@
 > **This is a fork**, published as `@waglo-private/music-metadata` on a private registry. It is
 > [Borewit/music-metadata](https://github.com/Borewit/music-metadata) 13.0.2 with fixes to tag
 > writing that are not upstream yet (see [CHANGELOG.md](CHANGELOG.md)); the branch
-> `master-upstream` follows upstream's `master`. In the examples below, import from
-> `@waglo-private/music-metadata` instead of `music-metadata`. Developed with
+> `master-upstream` follows upstream's `master`. The examples below import from
+> `@waglo-private/music-metadata`. Developed with
 > [nub](https://nubjs.com/): `nub install`, `nub run compile-src:prod`, `nubx vitest run`.
 > Releases are made with Sampo (`.sampo/`).
 
@@ -150,14 +150,17 @@ Support the maintenance and development of `music-metadata`:
 
 ## Installation
 
+The fork is published on a private registry, which must be the registry of the
+`@waglo-private` scope (or the default one) in your `.npmrc`:
+
 ```bash
-npm install music-metadata
+nub add @waglo-private/music-metadata
 ```
 
-Or with Yarn:
+Or with npm:
 
 ```bash
-yarn add music-metadata
+npm install @waglo-private/music-metadata
 ```
 
 ## API Documentation
@@ -226,7 +229,7 @@ parseFile(filePath: string, options?: IOptions): Promise<IAudioMetadata>
 
 ###### Example
 ```js
-import { parseFile } from 'music-metadata';
+import { parseFile } from '@waglo-private/music-metadata';
 import { inspect } from 'node:util';
 
 (async () => {
@@ -280,7 +283,7 @@ parseStream(stream: Readable, fileInfo?: IFileInfo | string, options?: IOptions)
 
 ###### Example
 ```js
-import { parseStream } from 'music-metadata';
+import { parseStream } from '@waglo-private/music-metadata';
 import { createReadStream } from 'fs';
 
 (async () => {
@@ -342,7 +345,7 @@ parseWebStream(webStream: ReadableStream<Uint8Array>, fileInfo?: IFileInfo | str
 ###### Example
 
 ```js
-import { parseWebStream } from 'music-metadata';
+import { parseWebStream } from '@waglo-private/music-metadata';
 
 (async () => {
   try {
@@ -395,7 +398,7 @@ parseBlob(blob: Blob, options?: IOptions): Promise<IAudioMetadata>
 ###### Example
 
 ```js
-import { parseBlob } from 'music-metadata';
+import { parseBlob } from '@waglo-private/music-metadata';
 
 (async () => {
   const fileInput = document.querySelector('input[type="file"]');
@@ -440,7 +443,7 @@ parseBuffer(uint8Array: Uint8Array, fileInfo?: IFileInfo | string, options?: IOp
 ###### Example
 
 ```js
-import { parseBuffer } from 'music-metadata';
+import { parseBuffer } from '@waglo-private/music-metadata';
 import fs from 'fs';
 
 (async () => {
@@ -485,7 +488,7 @@ parseFromTokenizer(tokenizer: ITokenizer, options?: IOptions): Promise<IAudioMet
 import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import { S3Client } from '@aws-sdk/client-s3';
 import { makeTokenizer } from '@tokenizer/s3';
-import { parseFromTokenizer as mmParseFromTokenizer } from 'music-metadata';
+import { parseFromTokenizer as mmParseFromTokenizer } from '@waglo-private/music-metadata';
 
 const s3 = new S3Client({
   region: 'eu-west-2',
@@ -574,7 +577,7 @@ Custom maps can be
 supplied through `INativeTag` and `INativeTagDict` generics.
 
 ```js
-import { parseFile, orderTags } from 'music-metadata';
+import { parseFile, orderTags } from '@waglo-private/music-metadata';
 import { inspect } from 'util';
 
 (async () => {
@@ -604,7 +607,7 @@ export function selectCover(pictures?: IPicture[]): IPicture | null
 ```
 
 ```js
-import { parseFile, selectCover } from 'music-metadata';
+import { parseFile, selectCover } from '@waglo-private/music-metadata';
 
 (async () => {
   const {common} = await parseFile(filePath);
@@ -788,7 +791,7 @@ available Nero chapter list is used instead.
 | MP4 Nero `chpl` | 100-nanosecond units | `10000000` |
 
 ```js
-import { parseFile } from 'music-metadata';
+import { parseFile } from '@waglo-private/music-metadata';
 
 const { format } = await parseFile('audiobook.m4b', { includeChapters: true });
 const chapters = (format.chapters ?? []).map(chapter => {
@@ -814,10 +817,10 @@ For editing chapters, see [MP4 chapters](#mp4-chapters).
 multi-track containers (MPEG-4, Matroska, ASF, and Ogg).
 Tracks can carry audio, video, subtitles, or
 metadata.
-Import `TrackType` from `music-metadata` to select tracks without knowing the container:
+Import `TrackType` from `@waglo-private/music-metadata` to select tracks without knowing the container:
 
 ```js
-import { parseFile, TrackType } from 'music-metadata';
+import { parseFile, TrackType } from '@waglo-private/music-metadata';
 
 const { format } = await parseFile('movie.mp4', { duration: true });
 const audioTracks = format.trackInfo.filter(track => track.type === TrackType.audio);
@@ -931,7 +934,7 @@ Pass it in bytes
 to [`parseStream`](#parsestream-function), along with the
 [`duration`](#ioptions-interface) parsing option:
 ```js
-import { parseStream } from 'music-metadata';
+import { parseStream } from '@waglo-private/music-metadata';
 import { inspect } from 'util';
 
 (async () => {
@@ -984,11 +987,11 @@ For the internal design and dependencies, see the [architecture guide](doc/archi
 
 ### Writing metadata
 
-Import the write API from `music-metadata` to edit FLAC, Ogg Vorbis/Opus,
+Import the write API from `@waglo-private/music-metadata` to edit FLAC, Ogg Vorbis/Opus,
 MP3, ADTS AAC, WAV, WMA/ASF, MP4/M4A/M4B, Monkey’s Audio, WavPack and Musepack metadata without re-encoding audio.
 
 ```js
-import { updateFile, updateBuffer } from 'music-metadata';
+import { updateFile, updateBuffer } from '@waglo-private/music-metadata';
 
 await updateFile('track.flac', {
   title: 'New title',
@@ -1039,7 +1042,7 @@ APEv1 and files with leading ID3
 tags are not supported for writing.
 
 Consumers migrating from `music-metadata-editor` should import the write functions
-and types from `music-metadata`.
+and types from `@waglo-private/music-metadata`.
 
 #### Editing a local file with MediaFile (Node.js)
 
@@ -1051,7 +1054,7 @@ It accepts the same options and returns the same `WriteResult` as `updateFile`.
 For example, to edit the title of an ID3v2.3 MP3 and write its common tags back as ID3v2.4:
 
 ```js
-import { MediaFile } from 'music-metadata';
+import { MediaFile } from '@waglo-private/music-metadata';
 
 const file = await MediaFile.open('track.mp3');
 file.metadata.common.title = 'New title';
@@ -1125,16 +1128,16 @@ players.
 
 ### CommonJS backward compatibility
 
-In Node.js ≥ 22.12, CommonJS projects can load `music-metadata` with `require`
+In Node.js ≥ 22.12, CommonJS projects can load `@waglo-private/music-metadata` with `require`
 in the default configuration:
 ```js
-const mm = require('music-metadata');
+const mm = require('@waglo-private/music-metadata');
 ```
 
 For earlier versions, use dynamic `import()`:
 ```js
 (async () => {
-  const mm = await import('music-metadata');
+  const mm = await import('@waglo-private/music-metadata');
 })();
 ```
 
@@ -1147,7 +1150,7 @@ If you need `module: "commonjs"`, use `load-esm`:
 import {loadEsm} from 'load-esm';
 
 (async () => {
-  const mm = await loadEsm<typeof import('music-metadata')>('music-metadata');
+  const mm = await loadEsm<typeof import('@waglo-private/music-metadata')>('@waglo-private/music-metadata');
 })();
 ```
 
@@ -1162,7 +1165,7 @@ Sequential examples:
 1.  Using recursion
 
     ```js
-    import { parseFile } from 'music-metadata';
+    import { parseFile } from '@waglo-private/music-metadata';
 
     function parseFiles(audioFiles) {
 
@@ -1183,7 +1186,7 @@ Sequential examples:
    Use [async/await](https://javascript.info/async-await)
 
    ```js
-   import { parseFile } from 'music-metadata';
+   import { parseFile } from '@waglo-private/music-metadata';
 
    // it is required to declare the function 'async' to allow the use of await
    async function parseFiles(audioFiles) {
@@ -1201,14 +1204,14 @@ Sequential examples:
 
 With TypeScript's [`"bundler"` module resolution](https://www.typescriptlang.org/tsconfig/#moduleResolution),
 the package root resolves to the cross-platform API by default. In server-side code,
-import Node.js-specific functions from `music-metadata/node`:
+import Node.js-specific functions from `@waglo-private/music-metadata/node`:
 
 ```ts
-import { parseFile, updateFile } from 'music-metadata/node';
+import { parseFile, updateFile } from '@waglo-private/music-metadata/node';
 ```
 
 For browser code, keep importing cross-platform functions such as `parseBlob` and
-`updateBuffer` from `music-metadata`.
+`updateBuffer` from `@waglo-private/music-metadata`.
 
 ## Licence
 

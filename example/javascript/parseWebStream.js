@@ -1,4 +1,4 @@
-import { parseWebStream } from 'music-metadata';
+import { parseWebStream } from '@waglo-private/music-metadata';
 
 (async () => {
   try {

@@ -1,4 +1,4 @@
-import { parseFile } from 'music-metadata';
+import { parseFile } from '@waglo-private/music-metadata';
 import { inspect } from 'node:util';
 
 (async () => {
