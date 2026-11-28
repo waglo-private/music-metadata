@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import AsfGuid from '../lib/asf/AsfGuid.js';
 import {
   InvalidFileError,
@@ -101,6 +101,21 @@ function simpleIndex(): Buffer {
   body.writeUInt32LE(1, 28);
   body.writeUInt16LE(1, 36);
   return object(AsfGuid.SimpleIndexObject, body);
+}
+/** An Index Object: one specifier, one block of `entries` entries starting at `position`. */
+function index(entries = 2, position = 0n): Buffer {
+  const body = Buffer.alloc(10 + 4 + 4 + 8 + entries * 4);
+  body.writeUInt32LE(1000, 0);
+  body.writeUInt16LE(1, 4);
+  body.writeUInt32LE(1, 6);
+  body.writeUInt16LE(1, 10);
+  body.writeUInt16LE(3, 12);
+  body.writeUInt32LE(entries, 14);
+  body.writeBigUInt64LE(position, 18);
+  for (let entry = 0; entry < entries; entry++) {
+    body.writeUInt32LE(entry * 128, 26 + entry * 4);
+  }
+  return object(AsfGuid.IndexObject, body);
 }
 function synthetic(extra: Uint8Array[] = [], tail: Uint8Array[] = [], propsBody?: Buffer): Buffer {
   const props = propsBody ?? Buffer.alloc(80);
@@ -899,6 +914,23 @@ describe('WMA / ASF metadata writing', () => {
     await expect(buildAsfUpdate(source, { title: 'New' }, {})).rejects.toBeInstanceOf(UnsupportedFeatureError);
   });
 
+  it('keeps a trailing Index Object as it is: its offsets are relative to the first data packet', async () => {
+    const tail = [index(), simpleIndex()];
+    const source = synthetic([], tail);
+    const output = await updateBuffer(source, { title: 'A longer title that moves the data object' });
+    const kept = Buffer.concat(tail);
+    assert.deepEqual(Buffer.from(output.subarray(output.length - kept.length)), kept);
+    assert.strictEqual((await parseBuffer(output)).common.title, 'A longer title that moves the data object');
+  });
+  it('rejects a malformed trailing Index Object', async () => {
+    const short = object(AsfGuid.IndexObject, Buffer.alloc(32));
+    await expect(updateBuffer(synthetic([], [short]), {})).rejects.toBeInstanceOf(InvalidFileError);
+    const counts = index();
+    counts.writeUInt32LE(3, 24 + 14);
+    await expect(updateBuffer(synthetic([], [counts]), {})).rejects.toBeInstanceOf(InvalidFileError);
+    const beyond = index(2, 100_000n);
+    await expect(updateBuffer(synthetic([], [beyond]), {})).rejects.toBeInstanceOf(InvalidFileError);
+  });
   it('rejects DRM/signatures, broadcast/video, complex indexes and populated placeholders', async () => {
     for (const guid of [
       AsfGuid.ContentEncryptionObject,
@@ -920,8 +952,10 @@ describe('WMA / ASF metadata writing', () => {
     const encrypted = synthetic();
     encrypted.writeUInt16LE(0x8001, 134 + 72);
     await expect(updateBuffer(encrypted, {})).rejects.toBeInstanceOf(UnsupportedFeatureError);
-    const complexIndex = synthetic([], [object(AsfGuid.IndexObject, Buffer.alloc(32))]);
-    await expect(updateBuffer(complexIndex, {})).rejects.toBeInstanceOf(UnsupportedFeatureError);
+    for (const guid of [AsfGuid.MediaObjectIndexObject, AsfGuid.TimecodeIndexObject]) {
+      const complexIndex = synthetic([], [object(guid, Buffer.alloc(32))]);
+      await expect(updateBuffer(complexIndex, {})).rejects.toBeInstanceOf(UnsupportedFeatureError);
+    }
     const placeholder = object(AsfGuid.ASF_Index_Placeholder_Object, Buffer.from([1]));
     await expect(updateBuffer(synthetic([extension([placeholder])]), {})).rejects.toBeInstanceOf(
       UnsupportedFeatureError
