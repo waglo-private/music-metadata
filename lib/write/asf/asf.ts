@@ -18,6 +18,42 @@ import {
 import { applyPatch } from './tags.js';
 
 /** Rewrite only the ASF header; data packets and packet-number-based Simple Index objects stay byte-identical. */
+/**
+ * An Index Object is kept as it is: its block positions are relative to the first data packet, so they
+ * survive a header of another size. Its structure is checked first: counts that fill the object exactly,
+ * and positions inside the packets.
+ */
+function validateIndexObject(body: Uint8Array, packetBytes: number): void {
+  const invalid = () => new InvalidFileError('Invalid ASF Index Object');
+  if (body.length < 10) {
+    throw invalid();
+  }
+  const specifiers = UINT16_LE.get(body, 4);
+  const blocks = UINT32_LE.get(body, 6);
+  let offset = 10 + specifiers * 4;
+  if (specifiers === 0 || blocks === 0 || offset > body.length) {
+    throw invalid();
+  }
+  for (let block = 0; block < blocks; block++) {
+    if (offset + 4 + specifiers * 8 > body.length) {
+      throw invalid();
+    }
+    const entries = UINT32_LE.get(body, offset);
+    for (let specifier = 0; specifier < specifiers; specifier++) {
+      if (UINT64_LE.get(body, offset + 4 + specifier * 8) > BigInt(packetBytes)) {
+        throw invalid();
+      }
+    }
+    offset += 4 + specifiers * 8 + entries * specifiers * 4;
+    if (offset > body.length) {
+      throw invalid();
+    }
+  }
+  if (offset !== body.length) {
+    throw invalid();
+  }
+}
+
 export async function buildAsfUpdate(
   source: ByteSource,
   patch: InternalPatch,
@@ -136,7 +172,8 @@ export async function buildAsfUpdate(
   if (packetBytes < packetCount * BigInt(minPacket) || packetBytes > packetCount * BigInt(maxPacket)) {
     throw new InvalidFileError('ASF packet count and data size disagree');
   }
-  // Other index formats can contain absolute offsets. Simple Index entries refer to unchanged packet numbers.
+  // Simple Index entries refer to unchanged packet numbers, and Index Object offsets are relative to the
+  // first data packet: both stay valid when the header grows. Other index formats are refused.
   let offset = oldSize + dataSize;
   let indexes = 0;
   while (offset < source.size) {
@@ -148,8 +185,13 @@ export async function buildAsfUpdate(
     if (size < 24 || size > source.size - offset) {
       throw new InvalidFileError('Invalid ASF trailing object size');
     }
+    if (AsfGuid.decode(index) === AsfGuid.IndexObject.str) {
+      validateIndexObject(await source.read(offset + 24, size - 24), dataSize - 50);
+      offset += size;
+      continue;
+    }
     if (AsfGuid.decode(index) !== AsfGuid.SimpleIndexObject.str) {
-      throw new UnsupportedFeatureError('ASF writing supports only trailing Simple Index objects');
+      throw new UnsupportedFeatureError('ASF writing supports only trailing Simple Index and Index objects');
     }
     if (size < 56) {
       throw new InvalidFileError('Truncated ASF Simple Index Object');
