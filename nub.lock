@@ -696,13 +696,13 @@ packages:
     resolution: {integrity: sha512-2DPO5OMHWKrBngC+fCmTQqemNF0gidRhp3lxbBmRhW+M1XJrfgPpqNqWVevXtn2f2ufD5ZaR1B6B641aAlcX5A==}
 
   '@waglo-private/sampo-linux-x64@0.26.3':
-    resolution: {integrity: sha512-vSJNozQcXnAJ17FAhqpDGqPOLulgOs80LYP6A+DcfUejjJuTlZVpIPbZuw2eMScsvNRobiUkVRJC6V5+98Cgjg==}
+    resolution: {gitHosted: true, integrity: sha512-vSJNozQcXnAJ17FAhqpDGqPOLulgOs80LYP6A+DcfUejjJuTlZVpIPbZuw2eMScsvNRobiUkVRJC6V5+98Cgjg==, tarball: https://npm.pkg.github.com/download/@waglo-private/sampo-linux-x64/0.26.3/297212a68a8e225f3c64457d6331a00457ae4326}
     cpu: [x64]
     os: [linux]
     hasBin: true
 
   '@waglo-private/sampo@0.26.3':
-    resolution: {integrity: sha512-qWZHdlKPGHOYkwN34duTivpx+wcJ9Of/M+GMpZPtIRRZVHrf6lu3HrbZk2RGPjgWBVioQRNy9Q9b0Y59fgLJ6w==}
+    resolution: {gitHosted: true, integrity: sha512-qWZHdlKPGHOYkwN34duTivpx+wcJ9Of/M+GMpZPtIRRZVHrf6lu3HrbZk2RGPjgWBVioQRNy9Q9b0Y59fgLJ6w==, tarball: https://npm.pkg.github.com/download/@waglo-private/sampo/0.26.3/8bd6cedf59c4280d1d8e078f4ae8ccb20b78fa83}
     engines: {node: '>=26.10.0'}
     hasBin: true
 
