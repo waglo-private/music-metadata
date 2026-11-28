@@ -7,6 +7,14 @@
 
 # music-metadata
 
+> **This is a fork**, published as `@waglo-private/music-metadata` on a private registry. It is
+> [Borewit/music-metadata](https://github.com/Borewit/music-metadata) 13.0.2 with fixes to tag
+> writing that are not upstream yet (see [CHANGELOG.md](CHANGELOG.md)); the branch
+> `master-upstream` follows upstream's `master`. In the examples below, import from
+> `@waglo-private/music-metadata` instead of `music-metadata`. Developed with
+> [nub](https://nubjs.com/): `nub install`, `nub run compile-src:prod`, `nubx vitest run`.
+> Releases are made with Sampo (`.sampo/`).
+
 **Read and write audio metadata in Node.js and browsers.**
 
 <img src="image/logo-music-metadata.jpg" width="60%" style="display: block; margin: auto;" alt="logo">

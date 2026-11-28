@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { InvalidFileError, parseBuffer, updateBuffer, updateFile, WriteError } from 'music-metadata';
+import { InvalidFileError, parseBuffer, updateBuffer, updateFile, WriteError } from '@waglo-private/music-metadata';
 import { fromBuffer, fromFile } from 'strtok3';
 import { describe, expect, it, vi } from 'vitest';
 import { updateBuffer as updateBrowserBuffer } from '../lib/core.js';
