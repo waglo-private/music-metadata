@@ -1,5 +1,11 @@
 # @waglo-private/music-metadata
 
+## 13.1.4 — 2026-11-30
+
+### Patch changes
+
+- [8bb1d1c1](https://github.com/waglo-private/music-metadata/commit/8bb1d1c11f770032bb195e66fa0cd148a980ea4c) Writing tags to an MP3 or AAC file no longer fails with "ID3 tag is not followed by MPEG audio or ADTS AAC" when zero bytes lie between the ID3v2 tag and the first audio frame: they are taken as padding and become part of the tag's own. A tag followed by anything else, or by zeros alone, is refused as before. — Thanks Robin Millette!
+
 ## 13.1.3 — 2026-11-28
 
 ### Patch changes
