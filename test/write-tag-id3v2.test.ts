@@ -24,6 +24,28 @@ const input = await readFile(sample);
 const audioOffset = (data: Uint8Array) => (data[0] === 73 ? 10 + syncSafe(data, 6) : 0);
 const payload = input.subarray(audioOffset(input));
 
+it('takes zero bytes between the ID3 tag and the audio as padding', async () => {
+  // Some encoders leave zeros after the tag's own length (1,044 of them in three MP3 of a live
+  // album): players skip them to the first frame.
+  const tagEnd = audioOffset(input);
+  const strayed = Buffer.concat([input.subarray(0, tagEnd), Buffer.alloc(1044), payload]);
+  const updated = await updateBuffer(strayed, { title: 'Lumières de vie' });
+  expect((await parseBuffer(updated)).common.title).toBe('Lumières de vie');
+  // the audio follows the new tag at once, whole
+  expect(Buffer.from(updated.subarray(audioOffset(updated))).equals(Buffer.from(payload))).toBe(true);
+  // and a second write finds the file as any other: nothing between its tag and its audio
+  const again = await updateBuffer(updated, { title: 'Encore' });
+  expect(Buffer.from(again.subarray(audioOffset(again))).equals(Buffer.from(payload))).toBe(true);
+});
+
+it('still refuses a tag followed by something that is not audio', async () => {
+  const tagEnd = audioOffset(input);
+  const junk = Buffer.concat([input.subarray(0, tagEnd), Buffer.alloc(16), Buffer.from('not audio')]);
+  await expect(updateBuffer(junk, { title: 'x' })).rejects.toThrow(/not followed by MPEG audio/);
+  const zeros = Buffer.concat([input.subarray(0, tagEnd), Buffer.alloc(4096)]);
+  await expect(updateBuffer(zeros, { title: 'x' })).rejects.toThrow(/not followed by MPEG audio/);
+});
+
 it('preserves the complete podcast URL', async () => {
   const podcastUrl = 'https://example.org/épisodes';
   const updated = await updateBuffer(payload, { podcastUrl });

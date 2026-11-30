@@ -62,6 +62,27 @@ function collectReplacementRatings(frames: Frame[], header: Uint8Array, body: Ui
   }
 }
 
+/** The most zeros taken as padding after a tag: past that, the file is not what it seems. */
+const MAX_STRAY_PADDING = 1024 * 1024;
+
+/** How many zero bytes lie between the end of the tag and what follows it (0 when none, or only zeros). */
+async function strayPadding(source: ByteSource, from: number, end: number): Promise<number> {
+  const limit = Math.min(end, from + MAX_STRAY_PADDING);
+  for (let offset = from; offset < limit; ) {
+    const chunk = await source.read(offset, Math.min(4096, limit - offset));
+    const at = chunk.findIndex(byte => byte !== 0);
+    if (at >= 0) {
+      return offset + at - from;
+    }
+    if (chunk.length === 0) {
+      break;
+    }
+    offset += chunk.length;
+  }
+  // zeros to the end, or more than a megabyte of them: left as they are, and refused as before
+  return 0;
+}
+
 /** Validate the first audio header without interpreting or rewriting the payload. */
 function validateAudioHeader(audio: Uint8Array, audioLength: number): 'mp3' | 'aac' {
   if (audio.length >= 2 && audio[0] === 255 && (audio[1] & 0xf6) === 0xf0) {
@@ -242,6 +263,13 @@ export async function buildId3Update(
         }
       }
     }
+  }
+  if (!embedded && audioOffset > 0) {
+    // Zeros between the tag and the first audio frame are padding the tag's length does not
+    // count: players skip them. They become part of the tag's own padding.
+    const stray = await strayPadding(source, audioOffset, audioEnd);
+    audioOffset += stray;
+    oldLength += stray;
   }
   const format: 'mp3' | 'aac' | 'wav' = embedded
     ? 'wav'
