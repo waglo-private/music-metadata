@@ -111,10 +111,13 @@ describe('WAV ID3v2.4 writing', () => {
     }
   });
 
-  it('replaces uppercase legacy chunks only with explicit opt-in', async () => {
+  it('upgrades an ID3v2.2 chunk to ID3v2.3, or replaces it with explicit opt-in', async () => {
     const legacy = Buffer.from([73, 68, 51, 2, 0, 0, 0, 0, 0, 0]);
     const input = wav([chunk('ID3 ', legacy)]);
-    await expect(updateBuffer(input, { title: 'New' })).rejects.toThrow('Only ID3v2.3 and ID3v2.4');
+    const upgraded = await updateBuffer(input, { title: 'New' });
+    const upgradedMetadata = await parseBuffer(upgraded, { mimeType: 'audio/wav' });
+    expect(upgradedMetadata.common.title).toBe('New');
+    expect(upgradedMetadata.format.tagTypes).toContain('ID3v2.3');
     const output = await updateBuffer(input, { title: 'New' }, { replaceId3: true });
     expect(chunks(output).filter(c => c.id.toLowerCase() === 'id3 ')).toHaveLength(1);
     expect((await parseBuffer(output, { mimeType: 'audio/wav' })).common.title).toBe('New');

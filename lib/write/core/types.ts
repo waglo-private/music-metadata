@@ -252,6 +252,13 @@ export interface WriteOptions {
   /** Remove a nonstandard leading ID3 tag when rewriting FLAC metadata. */
   stripFlacId3?: boolean;
   /**
+   * Ogg Vorbis/Opus: accept a stream whose last page lacks the end-of-stream flag, as some
+   * encoders leave it, when that page ends a complete packet; its pages are copied as they are,
+   * the flag left unset. Defaults to `false`: such a file may also be one cut at a page boundary,
+   * which the writer cannot tell apart.
+   */
+  acceptMissingEos?: boolean;
+  /**
    * Target amount of padding to keep or add, in bytes. Defaults to 8192.
    * ASF adds a Padding Object; an omitted option retains at least 8192 bytes on an edit.
    * MP4, Ogg Vorbis/Opus and APEv2 do not add padding and reject this option.

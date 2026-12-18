@@ -118,9 +118,10 @@ describe('AIFF ID3 writing', () => {
     expect((await parseBuffer(output, { mimeType: 'audio/aiff' })).common.title).toBe('Title');
   });
 
-  it('replaces the tag only with explicit opt-in when it is ID3v2.2', async () => {
+  it('upgrades an ID3v2.2 tag to ID3v2.3, or replaces it with explicit opt-in', async () => {
     const input = aiff([chunk('ID3 ', Buffer.from([73, 68, 51, 2, 0, 0, 0, 0, 0, 0]))]);
-    await expect(updateBuffer(input, patch)).rejects.toThrow('Only ID3v2.3 and ID3v2.4');
+    const upgraded = await updateBuffer(input, patch);
+    expect((await parseBuffer(upgraded, { mimeType: 'audio/aiff' })).format.tagTypes).toContain('ID3v2.3');
     const output = await updateBuffer(input, patch, { replaceId3: true });
     expect((await parseBuffer(output, { mimeType: 'audio/aiff' })).format.tagTypes).toContain('ID3v2.4');
   });

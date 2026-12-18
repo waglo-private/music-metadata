@@ -146,6 +146,172 @@ function v23DateFrames(key: 'TDRC' | 'TDOR', value: unknown): [string, string | 
       ];
 }
 
+/** ID3v2.2's three-letter frames under their ID3v2.3 names; their data is laid out the same. */
+const V22_TO_V23: Record<string, string> = {
+  BUF: 'RBUF',
+  CNT: 'PCNT',
+  COM: 'COMM',
+  CRA: 'AENC',
+  EQU: 'EQUA',
+  ETC: 'ETCO',
+  GEO: 'GEOB',
+  IPL: 'IPLS',
+  MCI: 'MCDI',
+  MLL: 'MLLT',
+  POP: 'POPM',
+  REV: 'RVRB',
+  RVA: 'RVAD',
+  SLT: 'SYLT',
+  STC: 'SYTC',
+  TAL: 'TALB',
+  TBP: 'TBPM',
+  TCM: 'TCOM',
+  TCO: 'TCON',
+  TCP: 'TCMP',
+  TCR: 'TCOP',
+  TDA: 'TDAT',
+  TDY: 'TDLY',
+  TEN: 'TENC',
+  TFT: 'TFLT',
+  TIM: 'TIME',
+  TKE: 'TKEY',
+  TLA: 'TLAN',
+  TLE: 'TLEN',
+  TMT: 'TMED',
+  TOA: 'TOPE',
+  TOF: 'TOFN',
+  TOL: 'TOLY',
+  TOR: 'TORY',
+  TOT: 'TOAL',
+  TP1: 'TPE1',
+  TP2: 'TPE2',
+  TP3: 'TPE3',
+  TP4: 'TPE4',
+  TPA: 'TPOS',
+  TPB: 'TPUB',
+  TRC: 'TSRC',
+  TRD: 'TRDA',
+  TRK: 'TRCK',
+  TS2: 'TSO2',
+  TSA: 'TSOA',
+  TSC: 'TSOC',
+  TSI: 'TSIZ',
+  TSP: 'TSOP',
+  TSS: 'TSSE',
+  TST: 'TSOT',
+  TT1: 'TIT1',
+  TT2: 'TIT2',
+  TT3: 'TIT3',
+  TXT: 'TEXT',
+  TXX: 'TXXX',
+  TYE: 'TYER',
+  UFI: 'UFID',
+  ULT: 'USLT',
+  WAF: 'WOAF',
+  WAR: 'WOAR',
+  WAS: 'WOAS',
+  WCM: 'WCOM',
+  WCP: 'WCOP',
+  WPB: 'WPUB',
+  WXX: 'WXXX'
+};
+
+/** The image formats a v2.2 PIC frame names, as the MIME types of a v2.3 APIC frame. */
+const V22_PICTURE_FORMATS: Record<string, string> = {
+  JPG: 'image/jpeg',
+  PNG: 'image/png',
+  GIF: 'image/gif',
+  BMP: 'image/bmp'
+};
+
+/**
+ * The frames of an ID3v2.2 tag body (its unsynchronisation already undone), as ID3v2.3 frames.
+ * PIC becomes APIC, its image format a MIME type; CM1, a comment some old taggers write, becomes
+ * TXXX:CM1. A frame with no ID3v2.3 counterpart is refused, naming it, rather than dropped.
+ */
+function upgradeV22Frames(data: Uint8Array): Frame[] {
+  const frames: Frame[] = [];
+  let offset = 0;
+  while (offset < data.length) {
+    if (data[offset] === 0) {
+      if (data.subarray(offset).some(byte => byte !== 0)) {
+        throw new InvalidFileError('Nonzero ID3 padding');
+      }
+      break;
+    }
+    if (offset + 6 > data.length) {
+      throw new InvalidFileError('Truncated ID3 frame header');
+    }
+    const id = String.fromCharCode(...data.subarray(offset, offset + 3));
+    if (!/^[A-Z0-9]{3}$/.test(id)) {
+      throw new InvalidFileError(`Invalid ID3v2.2 frame ID "${id.replace(/[^\x20-\x7e]/g, '?')}"`);
+    }
+    const size = (data[offset + 3] << 16) | (data[offset + 4] << 8) | data[offset + 5];
+    if (size === 0) {
+      throw new InvalidFileError('Empty ID3 frame');
+    }
+    if (offset + 6 + size > data.length) {
+      throw new InvalidFileError('ID3 frame exceeds tag size');
+    }
+    const body = data.slice(offset + 6, offset + 6 + size);
+    offset += 6 + size;
+    if (id === 'PIC') {
+      const format = String.fromCharCode(...body.subarray(1, 4)).toUpperCase();
+      const mime = V22_PICTURE_FORMATS[format];
+      if (body.length < 5 || !mime) {
+        throw new UnsupportedFeatureError(
+          `Cannot convert the ID3v2.2 frame PIC with image format "${format}" to ID3v2.3`
+        );
+      }
+      const mimeBytes = Uint8Array.from(mime, character => character.charCodeAt(0));
+      const apic = new Uint8Array(body.length - 3 + mimeBytes.length + 1);
+      apic[0] = body[0];
+      apic.set(mimeBytes, 1);
+      apic.set(body.subarray(4), mimeBytes.length + 2);
+      frames.push({ id: 'APIC', flags: 0, data: apic });
+    } else if (id === 'CM1') {
+      const text = decodeText(body).split('\0')[0] ?? '';
+      frames.push(...makeFrames('TXXX:CM1', text, 3));
+    } else if (V22_TO_V23[id]) {
+      frames.push({ id: V22_TO_V23[id], flags: 0, data: body });
+    } else {
+      throw new UnsupportedFeatureError(`Cannot convert the ID3v2.2 frame ${id} to ID3v2.3`);
+    }
+    if (frames.length > 100_000) {
+      throw new InvalidFileError('Too many ID3 frames');
+    }
+  }
+  return frames;
+}
+
+/** Whether a frame is a TXXX:CATALOGNUMBER; a flagged one, which cannot be read safely, counts as one. */
+function isCatalogNumber(frame: Frame): boolean {
+  if (frame.id !== 'TXXX') {
+    return false;
+  }
+  try {
+    return decodeText(decodeFrameData(frame)).split('\0')[0]?.toLowerCase() === 'catalognumber';
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * A CAT# frame (a catalog number some taggers write; no valid frame ID) becomes a
+ * TXXX:CATALOGNUMBER in its place. Beside another catalog number, which to keep is unclear: refused.
+ */
+function catalogNumberFromCatFrame(frames: Frame[], version: Id3Version): void {
+  const index = frames.findIndex(frame => frame.id === 'CAT#');
+  if (index < 0) {
+    return;
+  }
+  if (frames.filter(frame => frame.id === 'CAT#').length > 1 || frames.some(isCatalogNumber)) {
+    throw new UnsupportedFeatureError('A CAT# frame beside another catalog number: which one to keep is unclear');
+  }
+  const text = decodeText(decodeFrameData(frames[index])).split('\0')[0] ?? '';
+  frames.splice(index, 1, ...makeFrames('TXXX:CATALOGNUMBER', text, version));
+}
+
 export async function buildId3Update(
   source: ByteSource,
   patch: InternalPatch,
@@ -201,13 +367,18 @@ export async function buildId3Update(
         collectReplacementRatings(frames, header, await source.read(10, length));
       }
     } else {
-      if (header[3] !== 3 && header[3] !== 4) {
-        throw new UnsupportedFeatureError('Only ID3v2.3 and ID3v2.4 tags are writable');
+      if (![2, 3, 4].includes(header[3])) {
+        throw new UnsupportedFeatureError('Only ID3v2.2, ID3v2.3 and ID3v2.4 tags are writable');
       }
-      version = header[3];
-      // v2.3 tag-level unsynchronisation (0x80) is undone below; v2.4 applies it per frame and stays refused.
-      const unsynchronised = version === 3 && (header[5] & 0x80) !== 0;
-      if (header[4] !== 0 || (header[5] & ~(version === 3 ? 0xa0 : 0x20)) !== 0) {
+      // An ID3v2.2 tag is written back as ID3v2.3, each frame under its ID3v2.3 name.
+      const legacy = header[3] === 2;
+      version = legacy ? 3 : (header[3] as Id3Version);
+      // Tag-level unsynchronisation (0x80): v2.2 and v2.3 apply it to the whole tag body, undone
+      // below; v2.4 applies it to each frame's data, undone frame by frame. The tag is written
+      // back without it. v2.2's 0x40 is compression, v2.3's and v2.4's an extended header.
+      const tagUnsynchronised = (header[5] & 0x80) !== 0;
+      const unsynchronised = tagUnsynchronised && header[3] !== 4;
+      if (header[4] !== 0 || (header[5] & ~(legacy ? 0x80 : 0xa0)) !== 0) {
         throw new UnsupportedFeatureError('ID3 tag flags, extended headers and footers are not supported');
       }
       oldLength = syncSafe(header, 6);
@@ -223,7 +394,10 @@ export async function buildId3Update(
         // The whole v2.3 tag body, frame headers included, was unsynchronised; it is written back without.
         data = ID3v2Parser.removeUnsyncBytes(Uint8Array.from(data));
       }
-      let offset = 0;
+      if (legacy) {
+        frames.push(...upgradeV22Frames(data));
+      }
+      let offset = legacy ? data.length : 0;
       while (offset < data.length) {
         if (data[offset] === 0) {
           if (data.subarray(offset).some(byte => byte !== 0)) {
@@ -235,8 +409,9 @@ export async function buildId3Update(
           throw new InvalidFileError('Truncated ID3 frame header');
         }
         const id = String.fromCharCode(...data.subarray(offset, offset + 4));
-        if (!/^[A-Z0-9]{4}$/.test(id)) {
-          throw new InvalidFileError('Invalid ID3 frame ID');
+        // CAT#, a catalog number some taggers write, is no valid frame ID: it becomes TXXX:CATALOGNUMBER below.
+        if (!/^[A-Z0-9]{4}$/.test(id) && id !== 'CAT#') {
+          throw new InvalidFileError(`Invalid ID3 frame ID "${id.replace(/[^\x20-\x7e]/g, '?')}"`);
         }
         const size = version === 3 ? UINT32_BE.get(data, offset + 4) : syncSafe(data, offset + 4);
         if (size === 0) {
@@ -252,6 +427,10 @@ export async function buildId3Update(
           throw new InvalidFileError('ID3 frame exceeds tag size');
         }
         const frame: Frame = { id, flags, data: data.slice(offset + 10, offset + 10 + size) };
+        if (tagUnsynchronised && version === 4 && !(flags & 2)) {
+          // The tag's flag unsynchronised this frame's data without the frame's own flag saying so.
+          frame.data = ID3v2Parser.removeUnsyncBytes(frame.data);
+        }
         if (id === 'POPM' && patch.rating?.length && !(flags & 0x4c)) {
           frame.data = ratingBody(frame.data, !!(flags & 2), !!(flags & 1));
           frame.flags &= ~3;
@@ -262,6 +441,7 @@ export async function buildId3Update(
           throw new InvalidFileError('Too many ID3 frames');
         }
       }
+      catalogNumberFromCatFrame(frames, version);
     }
   }
   if (!embedded && audioOffset > 0) {

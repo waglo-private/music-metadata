@@ -208,7 +208,10 @@ export async function buildOggUpdate(
     ended = Boolean(header[5] & 4);
     offset += page.length;
   }
-  if (!ended || continued || packetIndex < headerCount) {
+  // With acceptMissingEos, a stream may end on a complete packet without the EOS flag (some
+  // encoders never set it): its pages are copied as they are, the flag left unset.
+  const unendedAccepted = options.acceptMissingEos === true && audioPages > 0;
+  if ((!ended && !unendedAccepted) || continued || packetIndex < headerCount) {
     throw new InvalidFileError('Incomplete Ogg stream');
   }
   return { chunks, paddingBytes: 0 };

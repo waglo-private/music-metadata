@@ -83,6 +83,11 @@ function ratingFrames(frames: Frame[], ratings: NonNullable<TagPatch['rating']>)
   });
 }
 
+/** A number pair's text, « 5/12 »: it may end with its terminator, or hold several values, the first counting. */
+function numberPairText(frame: Frame): string[] {
+  return (decodeText(frame.data).split('\0')[0] ?? '').split('/');
+}
+
 export function applyId3Patch(
   frames: Frame[],
   patch: InternalPatch,
@@ -152,7 +157,7 @@ export function applyId3Patch(
   if (patch.movementIndex !== undefined) {
     const pair = normalizeNumberPair(patch.movementIndex, 'movementIndex');
     const frame = frames.find(frame => frame.id === 'MVIN');
-    const previous = frame ? decodeText(frame.data).split('/') : [];
+    const previous = frame ? numberPairText(frame) : [];
     replace(
       'MVIN',
       pair === null
@@ -188,7 +193,7 @@ export function applyId3Patch(
     if (frame && frame.flags & 0x4f) {
       throw new UnsupportedFeatureError(`Cannot edit flagged ${id}`);
     }
-    const previous = frame ? decodeText(frame.data).split('/') : [];
+    const previous = frame ? numberPairText(frame) : [];
     const no = pair.no === undefined ? previous[0] : pair.no;
     const of = pair.of === undefined ? previous[1] : pair.of;
     replace(id, no == null && of == null ? null : `${no ?? ''}${of == null ? '' : `/${of}`}`);

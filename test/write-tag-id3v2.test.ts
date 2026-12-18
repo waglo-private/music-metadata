@@ -316,14 +316,15 @@ describe('ID3v2.4 metadata transfer', () => {
   it('rejects truncated sizes, invalid sync-safe sizes, and unsupported tag features', async () => {
     const truncated = input.subarray(0, 20);
     await expect(updateBuffer(truncated, {})).rejects.toThrow('exceeds file size');
-    for (const flag of [0x80, 0x40, 0x10]) {
+    for (const flag of [0x40, 0x10]) {
       const source = Buffer.from(input);
       source[5] = flag;
       await expect(updateBuffer(source, {})).rejects.toThrow('flags');
     }
+    // v2.4 frames read as v2.2 ones: their layout makes no sense there.
     const legacy = Buffer.from(input);
     legacy[3] = 2;
-    await expect(updateBuffer(legacy, {})).rejects.toThrow('Only ID3v2.3 and ID3v2.4');
+    await expect(updateBuffer(legacy, {})).rejects.toThrow(/ID3/);
     const bad = Buffer.from(input);
     bad[6] = 128;
     await expect(updateBuffer(bad, {})).rejects.toThrow('sync-safe');
@@ -1271,5 +1272,168 @@ describe('TXXX:ARTISTS', () => {
       const source = tag(Buffer.concat(makeFrames(key, ['A', 'B']).map(frame => encodeFrame(frame))));
       expect((await parseBuffer(source)).common.artists).toEqual(['A', 'B']);
     }
+  });
+});
+
+describe('tags the writer used to refuse', () => {
+  const utf16 = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+  const falseSyncs = (data: Uint8Array) =>
+    Buffer.from(
+      [...data].flatMap((byte, index) =>
+        byte === 0xff && (index === data.length - 1 || data[index + 1] === 0 || data[index + 1] >= 0xe0)
+          ? [byte, 0]
+          : [byte]
+      )
+    );
+  function frame(version: 3 | 4, id: string, body: Uint8Array, flags = 0): Buffer {
+    const header = Buffer.alloc(10);
+    header.write(id, 0, 'latin1');
+    if (version === 4) {
+      UINT32SYNCSAFE.put(header, 4, body.length);
+    } else {
+      header.writeUInt32BE(body.length, 4);
+    }
+    header.writeUInt16BE(flags, 8);
+    return Buffer.concat([header, body]);
+  }
+  function tagOf(version: 2 | 3 | 4, body: Uint8Array, flags = 0): Buffer {
+    const header = Buffer.from([73, 68, 51, version, 0, flags, 0, 0, 0, 0]);
+    UINT32SYNCSAFE.put(header, 6, body.length);
+    return Buffer.concat([header, body, payload]);
+  }
+  const ids = (data: Uint8Array) => {
+    const buffer = Buffer.from(data);
+    const version = buffer[3];
+    const end = 10 + syncSafe(buffer, 6);
+    const found: string[] = [];
+    for (let offset = 10; offset + 10 <= end && buffer[offset] !== 0; ) {
+      found.push(buffer.toString('latin1', offset, offset + 4));
+      offset += 10 + (version === 4 ? syncSafe(buffer, offset + 4) : buffer.readUInt32BE(offset + 4));
+    }
+    return found;
+  };
+
+  it('keeps a track total read from a frame whose text ends with its NUL terminator', async () => {
+    // Many writers end a text frame with a terminator: « 5/12\0 ». Updating the number alone
+    // took « 12\0 » as the total and then refused its own text.
+    for (const version of [3, 4] as const) {
+      const body = Buffer.concat([
+        frame(version, 'TRCK', Buffer.from('\x005/12\0', 'latin1')),
+        frame(version, 'TPOS', Buffer.from('\x001/2\0', 'latin1'))
+      ]);
+      const output = await updateBuffer(tagOf(version, body), { track: { no: 3 }, disk: { no: 2 } });
+      const { common } = await parseBuffer(output);
+      expect([common.trackNumber, common.trackTotal]).toEqual([3, 12]);
+      expect([common.discNumber, common.discTotal]).toEqual([2, 2]);
+    }
+  });
+
+  it('undoes ID3v2.4 tag-level unsynchronisation and writes the tag back without it', async () => {
+    const binary = Buffer.concat([Buffer.from('owner\0'), Buffer.from([0xff, 0xe0, 0xff, 0, 0xff])]);
+    const title = Buffer.concat([Buffer.from([3]), Buffer.from('Overture', 'utf8')]);
+    // The tag flag unsynchronises every frame's data; a frame may say so itself too, once only.
+    const lengthIndicated = Buffer.concat([Buffer.alloc(4), binary]);
+    UINT32SYNCSAFE.put(lengthIndicated, 0, binary.length);
+    const body = Buffer.concat([
+      frame(4, 'TIT2', falseSyncs(title)),
+      frame(4, 'PRIV', falseSyncs(binary)),
+      frame(4, 'GEOB', falseSyncs(lengthIndicated), 0x0003)
+    ]);
+    const output = await updateBuffer(tagOf(4, body, 0x80), { artist: 'Electric Light Orchestra' });
+    expect([...output.subarray(0, 6)]).toEqual([73, 68, 51, 4, 0, 0]);
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+    const metadata = await parseBuffer(output);
+    expect(metadata.common.title).toBe('Overture');
+    expect(metadata.common.artist).toBe('Electric Light Orchestra');
+    const priv = metadata.native['ID3v2.4']?.find(tag => tag.id === 'PRIV')?.value as { data: Uint8Array };
+    expect(Buffer.from(priv.data)).toEqual(Buffer.from([0xff, 0xe0, 0xff, 0, 0xff]));
+    expect(ids(output)).toEqual(['TIT2', 'PRIV', 'GEOB', 'TPE1']);
+    // the tag is written again the same way: nothing left to undo
+    expect(Buffer.from(await updateBuffer(output, { artist: 'Electric Light Orchestra' }))).toEqual(
+      Buffer.from(output)
+    );
+  });
+
+  it('turns a CAT# frame into TXXX:CATALOGNUMBER', async () => {
+    const body = Buffer.concat([
+      frame(3, 'TIT2', Buffer.from('\0Are "Friends" Electric?', 'latin1')),
+      frame(3, 'CAT#', Buffer.concat([Buffer.from([1]), utf16('BBL 40 CD')]))
+    ]);
+    const output = await updateBuffer(tagOf(3, body), { artist: 'Tubeway Army' });
+    expect(ids(output)).toEqual(['TIT2', 'TXXX', 'TPE1']);
+    const { common } = await parseBuffer(output);
+    expect(common.catalogNumber).toEqual(['BBL 40 CD']);
+    expect(common.artist).toBe('Tubeway Army');
+  });
+
+  it('refuses a CAT# frame beside a TXXX:CATALOGNUMBER, and other invalid frame ids, naming them', async () => {
+    const both = Buffer.concat([
+      frame(3, 'CAT#', Buffer.from('\0BBL 40 CD', 'latin1')),
+      frame(3, 'TXXX', Buffer.from('\0CATALOGNUMBER\0BBL 40', 'latin1'))
+    ]);
+    await expect(updateBuffer(tagOf(3, both), { title: 'x' })).rejects.toThrow(/CAT#/);
+    const other = frame(3, 'AB$D', Buffer.from('\0x', 'latin1'));
+    await expect(updateBuffer(tagOf(3, other), { title: 'x' })).rejects.toThrow('Invalid ID3 frame ID "AB$D"');
+  });
+
+  describe('ID3v2.2', () => {
+    function frame22(id: string, body: Uint8Array): Buffer {
+      const header = Buffer.alloc(6);
+      header.write(id, 0, 'latin1');
+      header.writeUIntBE(body.length, 3, 3);
+      return Buffer.concat([header, body]);
+    }
+    const image = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+    const body = Buffer.concat([
+      frame22('TT2', Buffer.from('\0Itch\0', 'latin1')),
+      frame22('TP1', Buffer.from('\0Brothomstates', 'latin1')),
+      frame22('TAL', Buffer.concat([Buffer.from([1]), utf16('Kobn-Tich-Ey EP')])),
+      frame22('TRK', Buffer.from('\x001/7', 'latin1')),
+      frame22('TYE', Buffer.from('\x001998', 'latin1')),
+      frame22('TCO', Buffer.from('\0(26)', 'latin1')),
+      frame22('COM', Buffer.from('\0engShort\0Ripped', 'latin1')),
+      frame22('CM1', Buffer.from('\0www.brothomStates.scene.org', 'latin1')),
+      frame22('PIC', Buffer.concat([Buffer.from('\0JPG\x03Cover\0', 'latin1'), image]))
+    ]);
+
+    it('upgrades the tag to ID3v2.3, each frame under its ID3v2.3 name', async () => {
+      const source = tagOf(2, body);
+      const before = (await parseBuffer(source)).common;
+      const output = await updateBuffer(source, { mbRecordingId: '00000000-0000-4000-8000-000000000000' });
+      expect(output[3]).toBe(3);
+      expect(ids(output)).toEqual(['TIT2', 'TPE1', 'TALB', 'TRCK', 'TYER', 'TCON', 'COMM', 'TXXX', 'APIC', 'UFID']);
+      expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+      const metadata = await parseBuffer(output);
+      expect(metadata.format.tagTypes).toEqual(['ID3v2.3']);
+      const after = metadata.common;
+      for (const key of [
+        'title',
+        'artist',
+        'album',
+        'trackNumber',
+        'trackTotal',
+        'year',
+        'genre',
+        'comments'
+      ] as const) {
+        expect(after[key], key).toEqual(before[key]);
+      }
+      expect(after.picture?.[0]).toMatchObject({ format: 'image/jpeg', type: 'Cover (front)', description: 'Cover' });
+      expect(Buffer.from(after.picture![0].data)).toEqual(image);
+      expect(metadata.native['ID3v2.3']?.find(tag => tag.id === 'TXXX:CM1')?.value).toBe('www.brothomStates.scene.org');
+    });
+
+    it('undoes its tag-level unsynchronisation', async () => {
+      const output = await updateBuffer(tagOf(2, falseSyncs(body), 0x80), { title: 'Itch' });
+      expect(output[5]).toBe(0);
+      const picture = (await parseBuffer(output)).common.picture?.[0];
+      expect(Buffer.from(picture!.data)).toEqual(image);
+    });
+
+    it('refuses a compressed tag, and a frame it cannot name in ID3v2.3', async () => {
+      await expect(updateBuffer(tagOf(2, body, 0x40), { title: 'x' })).rejects.toThrow('flags');
+      const unknown = Buffer.concat([body, frame22('CRM', Buffer.from('owner\0x', 'latin1'))]);
+      await expect(updateBuffer(tagOf(2, unknown), { title: 'x' })).rejects.toThrow('ID3v2.2 frame CRM');
+    });
   });
 });

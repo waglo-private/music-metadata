@@ -190,6 +190,36 @@ describe.each(['vorbis.ogg', 'opus.opus'])('Ogg %s', codec => {
     );
   });
 
+  it('accepts, when asked, a stream whose last page lacks the end-of-stream flag, and leaves it so', async () => {
+    // Some encoders never set the EOS flag: the file ends on a complete packet, its audio intact.
+    const input = await fixture();
+    const pages = readPages(input);
+    const last = pages[pages.length - 1]!;
+    expect(last.header[5]! & 4).toBe(4);
+    last.header[5] = last.header[5]! & ~4;
+    const unended = Buffer.concat([input.subarray(0, last.offset), buildPage(last.header, last.laces, last.body)]);
+    // by default refused, as a file cut at a page boundary is
+    await expect(updateBuffer(unended, { title: 'x' })).rejects.toThrow('Incomplete Ogg stream');
+    const output = await updateBuffer(unended, { title: 'Sans fin' }, { acceptMissingEos: true });
+    expect((await parseBuffer(output)).common.title).toBe('Sans fin');
+    const written = readPages(output);
+    const tail = written[written.length - 1]!;
+    expect(tail.header[5]! & 4).toBe(0);
+    expect(Buffer.from(tail.body)).toEqual(Buffer.from(last.body));
+    // the audio pages are the input's
+    const audio = (all: OggPage[]) =>
+      Buffer.concat(all.filter(page => pageGranule(page) > 0n).map(page => Buffer.from(page.body)));
+    expect(audio(written)).toEqual(audio(pages));
+  });
+
+  it('still refuses, even when asked, a stream cut before its first audio page', async () => {
+    const input = await fixture();
+    const firstAudio = readPages(input).find(page => pageGranule(page) > 0n)!;
+    await expect(
+      updateBuffer(input.subarray(0, firstAudio.offset), { title: 'x' }, { acceptMissingEos: true })
+    ).rejects.toThrow('Incomplete Ogg stream');
+  });
+
   it('preserves continuation through an empty page between audio fragments', async () => {
     const input = await fixture();
     const audio = readPages(input).find(page => pageGranule(page) > 0n)!;
