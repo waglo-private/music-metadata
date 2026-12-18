@@ -1313,6 +1313,30 @@ describe('tags the writer used to refuse', () => {
     return found;
   };
 
+  it('drops an empty frame (size 0, which ID3 forbids) and keeps the others', async () => {
+    // Task 53: Skepta's WOAF, WOAR and WOAS, Devlin's MCDI, Battles' WCOM, each of size 0.
+    for (const version of [3, 4] as const) {
+      const body = Buffer.concat([
+        frame(version, 'TPE1', Buffer.from('\x00Skepta', 'latin1')),
+        frame(version, 'WOAF', Buffer.alloc(0)),
+        frame(version, 'MCDI', Buffer.alloc(0)),
+        frame(version, 'TRCK', Buffer.from('\x001', 'latin1'))
+      ]);
+      const output = await updateBuffer(tagOf(version, body), { title: 'Oh My Diddy' });
+      expect(ids(output).sort()).toEqual(['TIT2', 'TPE1', 'TRCK']);
+      const { common } = await parseBuffer(output);
+      expect([common.title, common.artist, common.trackNumber]).toEqual(['Oh My Diddy', 'Skepta', 1]);
+    }
+  });
+
+  it('drops an empty ID3v2.2 frame too', async () => {
+    const v22 = (id: string, body: Uint8Array) =>
+      Buffer.concat([Buffer.from(id, 'latin1'), Buffer.from([0, 0, body.length]), body]);
+    const body = Buffer.concat([v22('TT2', Buffer.from('\x00Atlas', 'latin1')), v22('WCM', Buffer.alloc(0))]);
+    const output = await updateBuffer(tagOf(2, body), { artist: 'Battles' });
+    expect(ids(output).sort()).toEqual(['TIT2', 'TPE1']);
+  });
+
   it('keeps a track total read from a frame whose text ends with its NUL terminator', async () => {
     // Many writers end a text frame with a terminator: « 5/12\0 ». Updating the number alone
     // took « 12\0 » as the total and then refused its own text.

@@ -248,7 +248,9 @@ function upgradeV22Frames(data: Uint8Array): Frame[] {
     }
     const size = (data[offset + 3] << 16) | (data[offset + 4] << 8) | data[offset + 5];
     if (size === 0) {
-      throw new InvalidFileError('Empty ID3 frame');
+      // A frame of size 0 is forbidden and carries nothing: it is dropped (task 53).
+      offset += 6;
+      continue;
     }
     if (offset + 6 + size > data.length) {
       throw new InvalidFileError('ID3 frame exceeds tag size');
@@ -415,7 +417,9 @@ export async function buildId3Update(
         }
         const size = version === 3 ? UINT32_BE.get(data, offset + 4) : syncSafe(data, offset + 4);
         if (size === 0) {
-          throw new InvalidFileError('Empty ID3 frame');
+          // A frame of size 0 is forbidden and carries nothing: it is dropped (task 53).
+          offset += 10;
+          continue;
         }
         const rawFlags = (data[offset + 8] << 8) | data[offset + 9];
         // v2.3 flags are converted to the v2.4 layout, and back when the frame is encoded.
