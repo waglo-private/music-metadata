@@ -1,5 +1,12 @@
 # @waglo-private/music-metadata
 
+## 13.2.1 — 2026-12-18
+
+### Patch changes
+
+- [87b82040](https://github.com/waglo-private/music-metadata/commit/87b82040ce381bb613fb85ae38907396f781537c) Writing tags drops an ID3v2 frame of size 0 (which ID3 forbids, and which carries nothing) instead of refusing the file with « Empty ID3 frame ». — Thanks Robin Millette!
+- [8852df64](https://github.com/waglo-private/music-metadata/commit/8852df649c4818da9878fc7f9f9a49933e78c640) An AIFF whose FORM size is too small, its last chunk ending exactly at the end of the file (a writer grew that chunk without the FORM size), is read with a warning and written with the right FORM size, instead of being refused. — Thanks Robin Millette!
+
 ## 13.2.0 — 2026-12-18
 
 ### Minor changes
