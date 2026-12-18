@@ -142,6 +142,27 @@ describe('AIFF ID3 writing', () => {
     );
   });
 
+  it('takes a FORM size too small when its last chunk ends exactly at the end of the file', async () => {
+    // Task 53: an AIFF whose ID3 chunk was grown without its FORM size: 64 bytes short.
+    const padded = Buffer.concat([legacyTag('Being John Malkovich'), Buffer.alloc(80)]);
+    padded[9] += 80; // the padding inside the tag
+    const tag = chunk('ID3 ', padded);
+    const whole = aiff([tag]);
+    const short = Buffer.from(whole);
+    short.writeUInt32BE(whole.readUInt32BE(4) - 64, 4);
+    const read = await parseBuffer(short, { mimeType: 'audio/aiff' });
+    expect(read.common.album).toBe('Being John Malkovich');
+    const output = await updateBuffer(short, { title: 'Amphibian' }, { padding: 0 });
+    expect(Buffer.from(output).readUInt32BE(4)).toBe(output.length - 8);
+    expect(chunks(output).map(c => c.id)).toEqual(['COMM', 'ANNO', 'SSND', 'ID3 ']);
+    const { common: tags } = await parseBuffer(output, { mimeType: 'audio/aiff' });
+    expect([tags.title, tags.album]).toEqual(['Amphibian', 'Being John Malkovich']);
+    // A chunk past the FORM size that does not end at the end of the file is still refused.
+    await expect(updateBuffer(Buffer.concat([short, Buffer.alloc(2)]), patch)).rejects.toThrow(
+      'AIFF chunk exceeds container size'
+    );
+  });
+
   it('writes files, and leaves a truncated file untouched', async () => {
     const directory = await mkdtemp(path.join(tmpdir(), 'aiff-editor-'));
     try {

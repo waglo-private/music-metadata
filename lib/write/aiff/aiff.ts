@@ -18,7 +18,7 @@ export async function buildAiffUpdate(source: ByteSource, patch: TagPatch, optio
     throw new UnsupportedFeatureError('Only FORM/AIFF and FORM/AIFC containers are supported');
   }
   const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
-  const end = view.getUint32(4) + 8;
+  let end = view.getUint32(4) + 8;
   if (end < 12 || end > source.size) {
     throw new InvalidFileError('Invalid AIFF FORM size');
   }
@@ -38,7 +38,14 @@ export async function buildAiffUpdate(source: ByteSource, patch: TagPatch, optio
     const id = String.fromCharCode(...chunk.subarray(0, 4));
     const size = new DataView(chunk.buffer, chunk.byteOffset, 8).getUint32(4);
     if (offset + 8 + size > end) {
-      throw new InvalidFileError('AIFF chunk exceeds container size');
+      // A FORM size too small, its last chunk ending exactly at the end of the file (with or
+      // without its pad byte): a writer grew that chunk without the FORM size (task 53).
+      const chunkEnd = offset + 8 + size;
+      if (end < source.size && (chunkEnd === source.size || chunkEnd + (size % 2) === source.size)) {
+        end = source.size;
+      } else {
+        throw new InvalidFileError('AIFF chunk exceeds container size');
+      }
     }
     // Some writers omit the pad byte of an odd-sized final chunk; it is restored below.
     const length = Math.min(8 + size + (size % 2), end - offset);

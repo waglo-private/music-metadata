@@ -58,6 +58,17 @@ export class AIFFParser extends BasicParser {
         const chunkHeader = await this.readToken<iff.IChunkHeader>(iff.Header);
         remaining -= iff.Header.len;
         const available = this.tokenizer.fileInfo.size;
+        const left = available === undefined ? undefined : available - this.tokenizer.position;
+        if (
+          chunkHeader.chunkSize > remaining &&
+          left !== undefined &&
+          (chunkHeader.chunkSize === left || chunkHeader.chunkSize + (chunkHeader.chunkSize % 2) === left)
+        ) {
+          // A FORM size too small, its last chunk ending exactly at the end of the file: a writer
+          // grew that chunk without the FORM size.
+          this.metadata.addWarning(`FORM size too small for chunk ${chunkHeader.chunkID}, which ends the file`);
+          remaining = left;
+        }
         if (
           chunkHeader.chunkSize > remaining ||
           (available !== undefined && chunkHeader.chunkSize > available - this.tokenizer.position)
