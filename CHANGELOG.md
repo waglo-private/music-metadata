@@ -1,5 +1,11 @@
 # @waglo-private/music-metadata
 
+## 13.8.0 — 2026-12-21
+
+### Minor changes
+
+- [da4b0b68](https://github.com/waglo-private/music-metadata/commit/da4b0b68631c105c4532cb5af0c21091360fc0c6) A `keepReadAliases` write option: the other native fields which read into a written common field (`TXXX:STYLE` or Vorbis `STYLE` next to the genres, the Discogs date, label, catalog number and country, MP4's `NOTES` and `ALBUMARTISTSORT`) are kept, as the fork did before 13.7.0. Upstream's default, removing them, is unchanged. — Thanks Robin Millette!
+
 ## 13.7.0 — 2026-12-21
 
 ### Minor changes
