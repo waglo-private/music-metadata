@@ -130,7 +130,7 @@ export async function buildMp4Update(
       new Uint8Array(12),
       new Uint8Array(1)
     );
-    return atom('meta', zeros, handler, editItems(new Uint8Array(), patch, budget));
+    return atom('meta', zeros, handler, editItems(new Uint8Array(), patch, budget, options.keepReadAliases));
   };
   const rebuild = (bytes: Uint8Array, box: Box, delta: number, depth = 0, path = ''): Uint8Array => {
     path = `${path}/${box.type}`;
@@ -261,9 +261,11 @@ export async function buildMp4Update(
         'meta',
         zeros,
         ...children.map(c =>
-          c.type === 'ilst' ? editItems(bytes.subarray(c.start + c.header, c.end), patch, budget) : copyBox(bytes, c)
+          c.type === 'ilst'
+            ? editItems(bytes.subarray(c.start + c.header, c.end), patch, budget, options.keepReadAliases)
+            : copyBox(bytes, c)
         ),
-        ...(lists.length ? [] : [editItems(new Uint8Array(), patch, budget)])
+        ...(lists.length ? [] : [editItems(new Uint8Array(), patch, budget, options.keepReadAliases)])
       );
     }
     if (containers.has(box.type)) {

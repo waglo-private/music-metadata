@@ -896,6 +896,9 @@ ADTS AAC, WAV, AIFF/AIFF-C, WMA/ASF, MP4/M4A/M4B, Monkey’s Audio, WavPack and 
   end-of-stream flag, ending on a complete packet, is written, its pages copied as they are.
 - An ASF Index Object after the data is kept when WMA tags are updated.
 - Writing the same artists twice gives the same bytes (upstream moved `TXXX:ARTISTS` to the end).
+- `keepReadAliases: true`: the other native fields which read into a written common field
+  are kept (upstream removes them), such as `TXXX:STYLE` or Vorbis `STYLE` next to the genres,
+  the Discogs date, label, catalog number and country, or MP4's `NOTES` next to the comments.
 
 #### Update existing metadata
 

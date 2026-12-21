@@ -325,6 +325,13 @@ export interface WriteOptions {
    */
   acceptMissingEos?: boolean;
   /**
+   * The fork: keep the other native fields which the parser reads into a written common field,
+   * such as `TXXX:STYLE` or Vorbis `STYLE` next to the genres, the Discogs date, label, catalog
+   * number and country, or MP4's `NOTES` next to the comments. Defaults to `false`: they are
+   * removed, so that a changed or removed field does not read back from them.
+   */
+  keepReadAliases?: boolean;
+  /**
    * Target amount of padding to keep or add, in bytes. Defaults to 0.
    * ASF adds a Padding Object when padding is greater than 0.
    * MP4, Ogg and APEv2 do not add padding and reject this option.

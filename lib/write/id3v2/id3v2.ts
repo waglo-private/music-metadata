@@ -856,7 +856,16 @@ export async function buildId3Update(
     retained.splice(Math.min(index, retained.length), 0, ...makeNew(key, value));
     frames.splice(0, frames.length, ...retained);
   };
-  applyId3Patch(frames, patch, replace, options.id3TextEncoding, version, options.id3v23Separator, replacedLyrics);
+  applyId3Patch(
+    frames,
+    patch,
+    replace,
+    options.id3TextEncoding,
+    version,
+    options.id3v23Separator,
+    replacedLyrics,
+    options.keepReadAliases
+  );
   for (const [key, value] of Object.entries(patch.native ?? {})) {
     replace(key, value);
   }

@@ -280,7 +280,8 @@ export function applyId3Patch(
   textEncoding?: Id3TextEncoding,
   version: Id3Version = 4,
   separator?: string,
-  replacedLyrics: Frame[][] = []
+  replacedLyrics: Frame[][] = [],
+  keepReadAliases = false
 ): void {
   // ID3v2.3 has no frame for these: Picard writes them as user defined text
   const replaceText = (key: string, value: unknown) => {
@@ -300,8 +301,8 @@ export function applyId3Patch(
       userText(frames, 'ORIGINALYEAR') === undefined &&
       (year === undefined || year === userText(frames, 'DISCOGS_DATE')?.slice(0, 4));
   }
-  // A changed or removed field would read back from these frames
-  for (const [key, aliases] of Object.entries(readAliases)) {
+  // A changed or removed field would read back from these frames, unless they are kept
+  for (const [key, aliases] of keepReadAliases ? [] : Object.entries(readAliases)) {
     if (patch[key as keyof typeof readAliases] !== undefined) {
       for (const alias of aliases) {
         replace(alias, null);

@@ -110,7 +110,8 @@ function rawItem(key: string, body: Uint8Array): Uint8Array {
 export function editItems(
   bytes: Uint8Array,
   patch: TagPatch,
-  budget: AtomBudget = { remaining: maxAtoms }
+  budget: AtomBudget = { remaining: maxAtoms },
+  keepReadAliases = false
 ): Uint8Array {
   const existing = boxes(bytes, 0, bytes.length, budget).map(box => ({
     key: itemKey(bytes, box, budget),
@@ -352,9 +353,11 @@ export function editItems(
   }
   if (patch.comments !== undefined) {
     replace('©com', null);
-    replace(`${iTunesPrefix}NOTES`, null);
+    if (!keepReadAliases) {
+      replace(`${iTunesPrefix}NOTES`, null);
+    }
   }
-  if (patch.albumArtistSort !== undefined) {
+  if (patch.albumArtistSort !== undefined && !keepReadAliases) {
     replace(`${iTunesPrefix}ALBUMARTISTSORT`, null);
   }
   if (patch.copyright !== undefined) {

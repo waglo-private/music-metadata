@@ -122,9 +122,14 @@ function isHeaderComplete(codec: Codec, packets: readonly Uint8Array[]): boolean
  * @param patch - Tags to write
  * @returns The header packets to write
  */
-function patchHeaderPackets(codec: Codec, packets: readonly Uint8Array[], patch: TagPatch): Uint8Array[] {
+function patchHeaderPackets(
+  codec: Codec,
+  packets: readonly Uint8Array[],
+  patch: TagPatch,
+  keepReadAliases = false
+): Uint8Array[] {
   if (codec === 'flac') {
-    return patchFlacPackets(packets, patch);
+    return patchFlacPackets(packets, patch, keepReadAliases);
   }
   const pictures = validatePictures(patch.picture);
   const pictureComments =
@@ -141,7 +146,7 @@ function patchHeaderPackets(codec: Codec, packets: readonly Uint8Array[], patch:
   if (codec === 'vorbis' && (!parsed.suffix.length || !(parsed.suffix[0] & 1))) {
     throw new InvalidFileError('Missing Vorbis comment framing bit');
   }
-  const fields = applyVorbisPatch(parsed, patch, { pictureComments });
+  const fields = applyVorbisPatch(parsed, patch, { pictureComments, keepReadAliases });
   const comments = serializeVorbisComment(fields);
   if (prefixLength + comments.length + parsed.suffix.length > MAX_HEADER_PACKET) {
     throw new UnsupportedFeatureError('Ogg header packet exceeds 64 MiB');
@@ -152,13 +157,13 @@ function patchHeaderPackets(codec: Codec, packets: readonly Uint8Array[], patch:
 }
 
 /** In Ogg, each FLAC metadata block is a packet; the first packet holds the mapping header and the STREAMINFO block. */
-function patchFlacPackets(packets: readonly Uint8Array[], patch: TagPatch): Uint8Array[] {
+function patchFlacPackets(packets: readonly Uint8Array[], patch: TagPatch, keepReadAliases = false): Uint8Array[] {
   const mapping = packets[0].slice(0, FLAC_MAPPING_LENGTH);
   const source: FlacBlock[] = packets.map((packet, index) => {
     const block = index === 0 ? packet.subarray(FLAC_MAPPING_LENGTH) : packet;
     return { type: block[0] & 0x7f, data: block.subarray(4) };
   });
-  const blocks = applyFlacPatch(source, patch);
+  const blocks = applyFlacPatch(source, patch, keepReadAliases);
   if (blocks.length > MAX_HEADER_PACKETS) {
     throw new UnsupportedFeatureError('Ogg FLAC metadata block count exceeds limit of 10000');
   }
@@ -323,7 +328,7 @@ export async function buildOggUpdate(
               : 'Shared header/audio pages are not supported'
           );
         }
-        const packets = patchHeaderPackets(codec, headerPackets, patch);
+        const packets = patchHeaderPackets(codec, headerPackets, patch, options.keepReadAliases);
         // The headers which are written have to be accepted when they are read again
         if (packets.reduce((sum, packet) => sum + packet.length, 0) > MAX_HEADER_PACKET) {
           throw new UnsupportedFeatureError('Ogg header packet exceeds 64 MiB');

@@ -128,7 +128,7 @@ export async function buildFlacUpdate(
   const id3Prefix = options.stripFlacId3 ? new Uint8Array(0) : parsed.id3Prefix;
   const paddingTarget = validatePadding(options.padding);
 
-  const blocks = applyFlacPatch(parsed.blocks, patch);
+  const blocks = applyFlacPatch(parsed.blocks, patch, options.keepReadAliases);
 
   const oldMetadataSize = parsed.audioOffset - parsed.id3Prefix.length;
   const nonPadding = blocks.filter(block => block.type !== BLOCK_TYPE.PADDING);
@@ -158,13 +158,17 @@ export async function buildFlacUpdate(
  * @param patch - Tags to write
  * @returns The blocks to write
  */
-export function applyFlacPatch(source: readonly FlacBlock[], patch: InternalPatch): FlacBlock[] {
+export function applyFlacPatch(
+  source: readonly FlacBlock[],
+  patch: InternalPatch,
+  keepReadAliases = false
+): FlacBlock[] {
   const blocks = source.map(block => ({ type: block.type, data: block.data }));
   const commentIndex = blocks.findIndex(block => block.type === BLOCK_TYPE.VORBIS_COMMENT);
 
   const currentFields =
     commentIndex >= 0 ? parseVorbisComment(blocks[commentIndex]?.data) : { vendor: DEFAULT_VENDOR, comments: [] };
-  const updatedFields = applyVorbisPatch(currentFields, patch);
+  const updatedFields = applyVorbisPatch(currentFields, patch, { keepReadAliases });
   // Native values win over the common mapping, but FLAC artwork must remain
   // in PICTURE blocks for readers that do not inspect Vorbis artwork comments.
   let pictures = patch.picture;

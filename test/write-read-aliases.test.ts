@@ -70,6 +70,16 @@ describe('a written common field does not read back from another native field', 
     });
   }
 
+  // The fork: with keepReadAliases, the other field is kept as it was, the common field written next to it
+  describe.each(formats)('%s, with keepReadAliases', (_format, file, aliases) => {
+    it.each(aliases)('%s is kept when %s is written', async (native, field, value) => {
+      const tagged = await updateBuffer(await sample(file), { [field]: null, native: { [native]: 'stale' } });
+      const changed = await updateBuffer(tagged, { [field]: value }, { keepReadAliases: true });
+      const tags = Object.values((await parseBuffer(changed, { path: file })).native).flat();
+      expect(tags.filter(tag => tag.id === native).map(tag => tag.value)).toEqual(['stale']);
+    });
+  });
+
   describe.each(['flac/acoustid-fingerprint.flac', 'picard/home_id3v2.4.mp3', 'mp4/aac-faststart.m4a'])(
     'the deprecated publishers of %s',
     file => {

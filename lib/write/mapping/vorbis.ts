@@ -102,6 +102,8 @@ export interface VorbisPatchOptions {
    * native fields, so an explicit `native.METADATA_BLOCK_PICTURE` still wins.
    */
   pictureComments?: readonly VorbisComment[];
+  /** The fork: keep the other fields which read into a written common field (`WriteOptions.keepReadAliases`) */
+  keepReadAliases?: boolean;
 }
 
 /**
@@ -118,7 +120,7 @@ export function applyVorbisPatch(
   const comments = fields.comments.map(comment => ({ ...comment }));
   // A changed or removed field would read back from these fields.
   // They are removed first.
-  for (const [key, aliases] of Object.entries(readAliases)) {
+  for (const [key, aliases] of options.keepReadAliases ? [] : Object.entries(readAliases)) {
     if (patch[key as keyof typeof readAliases] !== undefined) {
       for (const alias of aliases) {
         removeField(comments, alias);
