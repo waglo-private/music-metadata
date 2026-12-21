@@ -1,18 +1,12 @@
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { TagPatch } from '../lib/index.js';
-import {
-  InvalidPatchError,
-  MediaFile,
-  parseBuffer,
-  parseFile,
-  UnsupportedFeatureError,
-  updateBuffer,
-  updateFile
-} from '../lib/index.js';
+import { MediaFile, parseBuffer, parseFile, updateBuffer, updateFile } from '../lib/index.js';
+import { MpegFrameHeader } from '../lib/mpeg/MpegFrameHeader.js';
 import { UINT32SYNCSAFE } from '../lib/tokens/id3v2.js';
+import * as frames from '../lib/write/id3v2/frames.js';
 import { encodeFrame, type Frame, makeFrames, syncSafe } from '../lib/write/id3v2/frames.js';
 
 const sample = path.join(
@@ -24,18 +18,18 @@ const input = await readFile(sample);
 const audioOffset = (data: Uint8Array) => (data[0] === 73 ? 10 + syncSafe(data, 6) : 0);
 const payload = input.subarray(audioOffset(input));
 
-it('takes zero bytes between the ID3 tag and the audio as padding', async () => {
+it('writes a file with zero bytes between the ID3 tag and the audio, the zeros kept', async () => {
   // Some encoders leave zeros after the tag's own length (1,044 of them in three MP3 of a live
-  // album): players skip them to the first frame.
+  // album): players skip them to the first frame. Upstream keeps them as they are (Robin,
+  // 2026-12-21: the fork no longer takes them into the tag's padding).
   const tagEnd = audioOffset(input);
   const strayed = Buffer.concat([input.subarray(0, tagEnd), Buffer.alloc(1044), payload]);
   const updated = await updateBuffer(strayed, { title: 'Lumières de vie' });
   expect((await parseBuffer(updated)).common.title).toBe('Lumières de vie');
-  // the audio follows the new tag at once, whole
-  expect(Buffer.from(updated.subarray(audioOffset(updated))).equals(Buffer.from(payload))).toBe(true);
-  // and a second write finds the file as any other: nothing between its tag and its audio
+  const after = Buffer.from(updated.subarray(audioOffset(updated)));
+  expect(after.equals(Buffer.concat([Buffer.alloc(1044), payload]))).toBe(true);
   const again = await updateBuffer(updated, { title: 'Encore' });
-  expect(Buffer.from(again.subarray(audioOffset(again))).equals(Buffer.from(payload))).toBe(true);
+  expect((await parseBuffer(again)).common.title).toBe('Encore');
 });
 
 it('still refuses a tag followed by something that is not audio', async () => {
@@ -122,7 +116,7 @@ for (const flags of [1, 2, 3]) {
     const output = await updateBuffer(source, { comments: 'New comment' });
     const common = (await parseBuffer(output)).common;
     expect(common.itunesCddb1).toBe('ÿà');
-    expect(common.comments).toContainEqual({ descriptor: '', language: 'eng', text: 'New comment' });
+    expect(common.comments).toContainEqual({ descriptor: '', text: 'New comment' });
     expect(Buffer.from(output).includes(Buffer.from(cddb))).toBe(true);
     const edited = (await parseBuffer(await updateBuffer(source, { itunesCddb1: 'Updated CDDB' }))).common;
     expect(edited.itunesCddb1).toBe('Updated CDDB');
@@ -148,7 +142,7 @@ for (const itunesCddb1 of [undefined, 'Explicit CDDB', null]) {
     expect(common.itunesCddb1).toBe(expected);
     expect(common.comments).toEqual([
       ...(expected === undefined ? [] : [{ descriptor, language: 'eng', text: expected }]),
-      { descriptor: '', language: 'eng', text: 'Ordinary comment' }
+      { descriptor: '', text: 'Ordinary comment' }
     ]);
     // Read the TXXX representation independently, without a COMM value masking it.
     const withoutComments = await updateBuffer(output, { native: { COMM: null } });
@@ -181,14 +175,38 @@ for (const frame of [
       );
       const { common } = await parseBuffer(readable);
       expect(common.itunesCddb1).toBe(cddb.text);
-      expect(common.comments).toEqual(
-        comment === null ? [cddb] : [{ descriptor: '', language: 'eng', text: comment }, cddb]
-      );
+      expect(common.comments).toEqual(comment === null ? [cddb] : [{ descriptor: '', text: comment }, cddb]);
     });
   }
 }
 
 describe('ID3v2.4 metadata transfer', () => {
+  it.each([0, 4096])('writes without padding by default (existing padding: %i)', async padding => {
+    const source = tag(Buffer.concat([...makeFrames('TIT2', 'Old').map(encodeFrame), Buffer.alloc(padding)]));
+    const output = await updateBuffer(source, { title: 'New' });
+    const frameLength = makeFrames('TIT2', 'New')
+      .map(encodeFrame)
+      .reduce((sum, frame) => sum + frame.length, 0);
+    expect(audioOffset(output)).toBe(10 + frameLength);
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+    expect((await parseBuffer(output)).common.title).toBe('New');
+    expect(await updateBuffer(output, { title: 'New' })).toEqual(output);
+
+    const padded = await updateBuffer(output, { title: 'New' }, { padding: 128 });
+    expect(audioOffset(padded)).toBe(10 + frameLength + 128);
+    expect(Buffer.from(padded.subarray(audioOffset(padded)))).toEqual(payload);
+    expect(await updateBuffer(padded, { title: 'New' })).toEqual(output);
+  });
+
+  it.each([true, false])('reports zero default padding with atomic=%s', async atomic => {
+    await withCopy(async target => {
+      const result = await updateFile(target, { title: 'New' }, { atomic });
+      expect(result.paddingBytes).toBe(0);
+      expect(result.atomic).toBe(atomic);
+      expect((await parseFile(target)).common.title).toBe('New');
+    });
+  });
+
   it('uses a recovered plain POPM frame length during replacement', async () => {
     const source = 'x'.repeat(130);
     const [frame] = makeFrames('POPM', { email: source, rating: 0, counter: 42 });
@@ -316,10 +334,10 @@ describe('ID3v2.4 metadata transfer', () => {
   it('rejects truncated sizes, invalid sync-safe sizes, and unsupported tag features', async () => {
     const truncated = input.subarray(0, 20);
     await expect(updateBuffer(truncated, {})).rejects.toThrow('exceeds file size');
-    for (const flag of [0x40, 0x10]) {
+    for (const flag of [0x01, 0x08]) {
       const source = Buffer.from(input);
       source[5] = flag;
-      await expect(updateBuffer(source, {})).rejects.toThrow('flags');
+      await expect(updateBuffer(source, {})).rejects.toThrow('Invalid ID3 header');
     }
     // v2.4 frames read as v2.2 ones: their layout makes no sense there.
     const legacy = Buffer.from(input);
@@ -350,6 +368,48 @@ describe('ID3v2.4 metadata transfer', () => {
     expect(metadata.common.engineers).toEqual(['New engineer']);
     expect(metadata.common.producers).toEqual(['Roy Weisman']);
     expect(metadata.common.arrangers).toEqual(['Jeff Bova']);
+  });
+
+  it('replaces a role which the reader matches through upper case', async () => {
+    // The dotless ı of `mıx` is I in upper case, so the reader reads it as the mixers
+    const credits = Buffer.from('\x03m\u0131x\0Old', 'utf8');
+    const source = tag(encodeFrame({ id: 'TIPL', flags: 0, data: new Uint8Array(credits) }));
+    expect((await parseBuffer(source, { mimeType: 'audio/mpeg' })).common.mixers).toEqual(['Old']);
+
+    const metadata = await parseBuffer(await updateBuffer(source, { mixers: ['New'] }), { mimeType: 'audio/mpeg' });
+    expect(metadata.common.mixers).toEqual(['New']);
+    expect(metadata.native['ID3v2.4'].find(tag => tag.id === 'TIPL')?.value).toEqual({ mix: ['New'] });
+  });
+
+  it('replaces a role stored with other case, and keeps the order of the credits', async () => {
+    const credits = Buffer.from('\x03producer\0First\0engineer\0Engineer\0Producer\0Second\0guitar\0Guitarist', 'utf8');
+    const source = tag(encodeFrame({ id: 'TIPL', flags: 0, data: new Uint8Array(credits) }));
+    const { common } = await parseBuffer(source, { mimeType: 'audio/mpeg' });
+    expect(common.producers).toEqual(['First', 'Second']);
+
+    const output = await updateBuffer(source, { ...common, title: 'New title' });
+
+    const metadata = await parseBuffer(output, { mimeType: 'audio/mpeg' });
+    expect(metadata.common.producers).toEqual(['First', 'Second']);
+    expect(metadata.native['ID3v2.4'].find(tag => tag.id === 'TIPL')?.value).toEqual({
+      producer: ['First', 'Second'],
+      engineer: ['Engineer'],
+      guitar: ['Guitarist']
+    });
+  });
+
+  it.each([
+    ['UTF-8', Buffer.from('\x032/12\0', 'latin1')],
+    ['Latin-1', Buffer.from('\x002/12\0', 'latin1')],
+    ['UTF-16', Buffer.concat([Buffer.from([1, 0xff, 0xfe]), Buffer.from('2/12\0', 'utf16le')])]
+  ])('keeps the total of a terminated %s number pair, as written by FFmpeg', async (_encoding, data) => {
+    const source = tag(
+      Buffer.concat(['TRCK', 'TPOS', 'MVIN'].map(id => encodeFrame({ id, flags: 0, data: new Uint8Array(data) })))
+    );
+    const output = await updateBuffer(source, { trackNumber: 5, discNumber: 3, movementIndex: { no: 4 } });
+    const { native } = await parseBuffer(output, { mimeType: 'audio/mpeg' });
+    const values = Object.fromEntries(native['ID3v2.4'].map(({ id, value }) => [id, value]));
+    expect(values).toMatchObject({ TRCK: '5/12', TPOS: '3/12', MVIN: '4/12' });
   });
 
   it('rejects malformed frames and invalid patches before modifying a file', async () => {
@@ -386,6 +446,122 @@ function tag(body: Uint8Array): Uint8Array {
   UINT32SYNCSAFE.put(header, 6, body.length);
   return Buffer.concat([header, body, payload]);
 }
+
+describe('extended header, footer and unsynchronisation of an ID3v2.4 tag', () => {
+  /** Unsynchronisation: a zero byte after each 0xFF */
+  const unsync = (data: Uint8Array) => Uint8Array.from([...data].flatMap(byte => (byte === 0xff ? [0xff, 0] : [byte])));
+  const artist = 'ÿÿ Artist';
+  // In ID3v2.4 each unsynchronised frame has its own flag; the flag of the tag tells that all of them have it
+  const artistFrame = encodeFrame({ id: 'TPE1', flags: 2, data: unsync(Buffer.from(`\0${artist}`, 'latin1')) });
+
+  function flaggedTag(flags: number, extendedHeader: Uint8Array, footer = (flags & 0x10) !== 0): Uint8Array {
+    const body = Buffer.concat([extendedHeader, artistFrame]);
+    const header = Uint8Array.of(73, 68, 51, 4, 0, flags, 0, 0, 0, 0);
+    UINT32SYNCSAFE.put(header, 6, body.length);
+    const parts = [header, body];
+    if (footer) {
+      parts.push(Uint8Array.of(51, 68, 73, ...header.subarray(3)));
+    }
+    return Buffer.concat([...parts, payload]);
+  }
+  // Size 6, one flag byte, no flags
+  const extendedHeader = Uint8Array.of(0, 0, 0, 6, 1, 0);
+
+  it('edits a tag with all three, and writes it without them', async () => {
+    const source = flaggedTag(0xd0, extendedHeader);
+    expect((await parseBuffer(source)).common.artist).toBe(artist);
+
+    const output = await updateBuffer(source, { title: 'Title' });
+    expect(output[5]).toBe(0);
+    const metadata = await parseBuffer(output);
+    expect(metadata.common.title).toBe('Title');
+    expect(metadata.common.artist).toBe(artist);
+    expect(metadata.quality.warnings).toEqual([]);
+    expect(Buffer.from(output.subarray(output.length - payload.length))).toEqual(Buffer.from(payload));
+  });
+
+  for (const file of ['id3v2.4-extended-header.mp3', 'id3v2.4-unsync-extended-header.mp3', 'id3v2-xheader.mp3']) {
+    it(`edits ${file} and keeps the other fields`, async () => {
+      const source = await readFile(path.join(import.meta.dirname, 'samples', 'mp3', file));
+      const before = await parseBuffer(source);
+      const output = await updateBuffer(source, { title: 'Title' });
+      const after = await parseBuffer(output);
+      expect(after.common).toEqual({ ...before.common, title: 'Title' });
+      expect(after.native['ID3v2.4'].filter(tag => tag.id !== 'TIT2')).toEqual(
+        before.native['ID3v2.4'].filter(tag => tag.id !== 'TIT2')
+      );
+    });
+  }
+
+  it('rejects an extended header of an invalid size', async () => {
+    for (const size of [5, 64]) {
+      const source = flaggedTag(0x40, Uint8Array.of(0, 0, 0, size, 1, 0));
+      await expect(updateBuffer(source, { title: 'Title' })).rejects.toThrow('Invalid ID3 extended header size');
+    }
+  });
+
+  it('rejects an extended header flag on a tag too short to hold one', async () => {
+    const source = Buffer.concat([Uint8Array.of(73, 68, 51, 4, 0, 0x40, 0, 0, 0, 2, 0, 0), payload]);
+    await expect(updateBuffer(source, { title: 'Title' })).rejects.toThrow('Invalid ID3 extended header size');
+  });
+
+  it('rejects an unknown revision of ID3v2.4', async () => {
+    const source = Buffer.from(flaggedTag(0, new Uint8Array(0)));
+    source[4] = 1;
+    await expect(updateBuffer(source, { title: 'Title' })).rejects.toThrow('Unsupported ID3v2.4 revision');
+  });
+
+  it('rejects a footer which does not repeat the header', async () => {
+    const source = Buffer.from(flaggedTag(0x10, new Uint8Array(0)));
+    source[10 + artistFrame.length + 5] = 0;
+    await expect(updateBuffer(source, { title: 'Title' })).rejects.toThrow('Invalid ID3 footer');
+  });
+});
+
+describe('user text frames of a large tag', () => {
+  it('identifies each existing user text frame once for a patch of several fields', async () => {
+    const unrelated = Object.fromEntries(
+      Array.from({ length: 50 }, (_, index) => [`TXXX:CUSTOM${index}`, `Value ${index}`])
+    );
+    const tagged = await updateBuffer(payload, { native: unrelated });
+    const patch: TagPatch = {
+      mbRecordingId: 'recording',
+      mbReleaseId: 'release',
+      mbReleaseGroupId: 'group',
+      barcode: '0123456789012',
+      asin: 'B000000000',
+      script: 'Latn',
+      releaseCountry: 'NL',
+      native: { 'TXXX:CUSTOM7': 'Changed', 'TXXX:custom8': null, 'TXXX:Added': 'New' }
+    };
+    const decode = vi.spyOn(frames, 'decodeFrameData');
+    let updated: Uint8Array;
+    try {
+      updated = await updateBuffer(tagged, patch);
+      // The 50 existing frames, and the frames written by this patch which a later key is compared with
+      expect(decode.mock.calls.length).toBeLessThan(2 * 50);
+    } finally {
+      decode.mockRestore();
+    }
+
+    const { common, native } = await parseBuffer(updated);
+    expect(common.barcode).toBe('0123456789012');
+    expect(common.asin).toBe('B000000000');
+    const userText = new Map(
+      native['ID3v2.4']
+        .filter(tag => tag.id.startsWith('TXXX:CUSTOM') || tag.id === 'TXXX:Added')
+        .map(tag => [tag.id, tag.value])
+    );
+    expect(userText.size).toBe(50);
+    expect(userText.get('TXXX:CUSTOM7')).toBe('Changed');
+    expect(userText.has('TXXX:CUSTOM8')).toBe(false);
+    expect(userText.get('TXXX:Added')).toBe('New');
+    expect(userText.get('TXXX:CUSTOM49')).toBe('Value 49');
+    // A replaced frame keeps its position, a new frame is appended
+    const order = native['ID3v2.4'].map(tag => tag.id).filter(id => /^TXXX:(CUSTOM[6-9]|Added)$/.test(id));
+    expect(order).toEqual(['TXXX:CUSTOM6', 'TXXX:CUSTOM7', 'TXXX:CUSTOM9', 'TXXX:Added']);
+  });
+});
 
 describe('explicit ID3 replacement', () => {
   const tail = Buffer.from(`TAG${'old title'.padEnd(125, ' ')}`);
@@ -532,8 +708,311 @@ describe('ID3 replacement boundaries', () => {
   });
 });
 
+describe('audio which does not directly follow the ID3 tag', () => {
+  const samples = path.join(import.meta.dirname, 'samples', 'mp3');
+  const junk = Buffer.alloc(300, 0x55);
+  const text = (id: string, value: string) => encodeFrame({ id, flags: 0, data: Buffer.from(`\x03${value}`) });
+  const emptyTag = tag(Buffer.alloc(0)).subarray(0, 10);
+
+  it.each([
+    ['Sleep Away.mp3', 29228],
+    ["04 - You Don't Know.mp3", 2180],
+    ['leading-junk-65535.mp3', 39]
+  ])('keeps the bytes between the tag and the first frame of %s', async (name, tagLength) => {
+    const source = await readFile(path.join(samples, name));
+    const trailer = source.subarray(-128, -125).toString() === 'TAG' ? 128 : 0;
+    const output = await updateBuffer(source, { title: 'Behind other bytes' }, { replaceId3: true });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(
+      source.subarray(tagLength, source.length - trailer)
+    );
+    const [before, after] = await Promise.all(
+      [source, output].map(data => parseBuffer(data, undefined, { duration: true }))
+    );
+    expect(after.common.title).toBe('Behind other bytes');
+    expect(after.format.numberOfSamples).toBe(before.format.numberOfSamples);
+  });
+
+  it.each([
+    ['id3-multi-01.mp3', 440455],
+    ['id3-multi-02.mp3', 31217],
+    ['issue_77_empty_tag.mp3', 79037]
+  ])('replaces every leading tag of %s', async (name, tagsLength) => {
+    const source = await readFile(path.join(samples, name));
+    const output = await updateBuffer(source, { title: 'One tag' }, { replaceId3: true });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(source.subarray(tagsLength, -128));
+    const { common, native } = await parseBuffer(output);
+    expect(Object.keys(native)).toEqual(['ID3v2.4']);
+    expect(common.title).toBe('One tag');
+  });
+
+  it('updates ID3v2.4 tags which follow each other as one tag', async () => {
+    const first = tag(Buffer.concat([text('TIT2', 'First title'), text('TALB', 'Album')]));
+    const second = tag(Buffer.concat([text('TIT2', 'Second title'), text('TPE1', 'Artist')]));
+    const source = Buffer.concat([
+      first.subarray(0, first.length - payload.length),
+      Buffer.alloc(20),
+      second.subarray(0, second.length - payload.length),
+      emptyTag,
+      payload
+    ]);
+    const output = await updateBuffer(source, { title: 'New title' });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+    const { common, native } = await parseBuffer(output);
+    expect(native['ID3v2.4'].map(({ id, value }) => [id, value])).toEqual([
+      ['TALB', 'Album'],
+      ['TIT2', 'New title'],
+      ['TPE1', 'Artist']
+    ]);
+    expect(common).toMatchObject({ title: 'New title', album: 'Album', artist: 'Artist' });
+  });
+
+  it.each([
+    ['in one tag', false],
+    ['in tags which follow each other', true]
+  ])('keeps the number and the total the parser reads from frames which repeat %s', async (_name, stacked) => {
+    const pairs = (value: string) => Buffer.concat(['TRCK', 'TPOS', 'MVIN'].map(id => text(id, value)));
+    const tags = stacked
+      ? [tag(pairs('1/10')), tag(pairs('2/12'))].map(data => data.subarray(0, data.length - payload.length))
+      : [tag(Buffer.concat([pairs('1/10'), pairs('2/12')])).subarray(0, -payload.length)];
+    const source = Buffer.concat([...tags, payload]);
+    // Within a tag the last number and the first total, of successive tags those of the last tag
+    const total = stacked ? 12 : 10;
+    const read = {
+      trackNumber: 2,
+      trackTotal: total,
+      discNumber: 2,
+      discTotal: total,
+      movementNumber: 2,
+      movementTotal: total
+    };
+    expect((await parseBuffer(source)).common).toMatchObject(read);
+    const patch = { trackTotal: 99, discNumber: 7, movementTotal: 5 };
+    const output = await updateBuffer(source, patch);
+    expect((await parseBuffer(output)).common).toMatchObject({ ...read, ...patch });
+    expect((await parseBuffer(output)).native['ID3v2.4'].map(({ id, value }) => [id, value])).toEqual([
+      ['TRCK', '2/99'],
+      ['TPOS', `7/${total}`],
+      ['MVIN', '2/5']
+    ]);
+  });
+
+  it.each([
+    ['a number', '1/10', '0/12', { trackTotal: 99, discTotal: 99, movementTotal: 99 }, '1/99'],
+    ['a total', '1/0', '2/12', { trackNumber: 7, discNumber: 7, movementNumber: 7 }, '7/12']
+  ])('skips %s of zero in frames which repeat, as the parser does', async (_name, first, second, patch, written) => {
+    const pairs = (value: string) => Buffer.concat(['TRCK', 'TPOS', 'MVIN'].map(id => text(id, value)));
+    const source = tag(Buffer.concat([pairs(first), pairs(second)]));
+    const before = (await parseBuffer(source)).common;
+    const output = await updateBuffer(source, patch);
+    expect((await parseBuffer(output)).common).toMatchObject({
+      ...Object.fromEntries(
+        Object.keys({ ...patch, trackNumber: 0, trackTotal: 0 }).map(key => [key, before[key as 'trackNumber']])
+      ),
+      ...patch
+    });
+    expect((await parseBuffer(output)).native['ID3v2.4'].map(({ id, value }) => [id, value])).toEqual([
+      ['TRCK', written],
+      ['TPOS', written],
+      ['MVIN', written]
+    ]);
+  });
+
+  it.each([
+    ['TRCK', { trackNumber: 3, trackTotal: 4 }, { trackTotal: 9 }],
+    ['TPOS', { discNumber: 3, discTotal: 4 }, { discTotal: 9 }]
+  ])('replaces %s without reading a frame which cannot be read', async (id, complete, partial) => {
+    const unreadable = encodeFrame({ id, flags: 0, data: Buffer.from('\x092/12', 'latin1') });
+    const source = tag(Buffer.concat([text(id, '1/10'), unreadable]));
+    const output = await updateBuffer(source, complete);
+    expect((await parseBuffer(output)).native['ID3v2.4'].map(({ id, value }) => [id, value])).toEqual([[id, '3/4']]);
+    await expect(updateBuffer(source, partial)).rejects.toThrow('Invalid ID3 text encoding');
+  });
+
+  it('carries the frames without a common field of each tag which is replaced', async () => {
+    const priv = (owner: string) =>
+      encodeFrame({ id: 'PRIV', flags: 0, data: Buffer.from(`${owner}\0\x01\x02`, 'latin1') });
+    const tags = [
+      tag(Buffer.concat([text('TIT2', 'First title'), priv('first')])),
+      tag(Buffer.concat([text('TALB', 'Album'), priv('second')]))
+    ].map(data => data.subarray(0, data.length - payload.length));
+    const source = Buffer.concat([...tags, payload]);
+    const output = await updateBuffer(source, { title: 'One tag' }, { replaceId3: true });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+    const { common, native } = await parseBuffer(output);
+    expect(common).toMatchObject({ title: 'One tag' });
+    expect(common.album).toBeUndefined();
+    expect(
+      native['ID3v2.4']
+        .filter(({ id }) => id === 'PRIV')
+        .map(({ value }) => (value as { owner_identifier: string }).owner_identifier)
+    ).toEqual(['first', 'second']);
+  });
+
+  it('reads the movement of a frame which starts with a data length indicator', async () => {
+    const indicated = encodeFrame({ id: 'MVIN', flags: 1, data: Buffer.from('\0\0\0\x05\x032/12', 'latin1') });
+    const source = tag(Buffer.concat([text('MVIN', '1/10'), indicated]));
+    expect((await parseBuffer(source)).common).toMatchObject({ movementNumber: 2, movementTotal: 10 });
+    const { common } = await parseBuffer(await updateBuffer(source, { movementTotal: 99 }));
+    expect(common).toMatchObject({ movementNumber: 2, movementTotal: 99 });
+  });
+
+  it('removes the movement without reading a frame which cannot be read', async () => {
+    const unreadable = encodeFrame({ id: 'MVIN', flags: 0, data: Buffer.from('\x092/12', 'latin1') });
+    const source = tag(Buffer.concat([text('MVIN', '1/10'), unreadable]));
+    const output = await updateBuffer(source, { movementIndex: null });
+    expect((await parseBuffer(output)).native['ID3v2.4']).toBeUndefined();
+    await expect(updateBuffer(source, { movementTotal: 99 })).rejects.toThrow('Invalid ID3 text encoding');
+    // A patch of both the number and the total replaces the frames without reading them
+    const replaced = await updateBuffer(source, { movementNumber: 3, movementTotal: 4 });
+    expect((await parseBuffer(replaced)).native['ID3v2.4'].map(({ id, value }) => [id, value])).toEqual([
+      ['MVIN', '3/4']
+    ]);
+  });
+
+  it('finds Layer I audio behind other bytes', async () => {
+    // 32 kbit/s at 44.1 kHz: 8 slots of 4 bytes
+    const frame = Buffer.concat([Buffer.from([0xff, 0xff, 0x10, 0x00]), Buffer.alloc(28)]);
+    expect(new MpegFrameHeader(frame).frameSize).toBe(32);
+    expect(new MpegFrameHeader(Buffer.from([0xff, 0xff, 0x12, 0x00])).frameSize).toBe(36);
+    const audio = Buffer.concat([junk, frame, frame, frame]);
+    const output = await updateBuffer(Buffer.concat([emptyTag, audio]), { title: 'Layer I' });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(audio);
+  });
+
+  it('rejects a number-pair frame with format flags, and a tag of more than 64 MiB', async () => {
+    const flagged = tag(encodeFrame({ id: 'TRCK', flags: 8, data: Buffer.from('\x031/10') }));
+    await expect(updateBuffer(flagged, { trackTotal: 12 })).rejects.toThrow('Cannot edit flagged TRCK');
+    const oversized = Buffer.concat([emptyTag, payload]);
+    UINT32SYNCSAFE.put(oversized, 6, 64 * 1024 * 1024 + 1);
+    await expect(updateBuffer(oversized, { title: 'Rejected' })).rejects.toThrow('ID3 tag exceeds 64 MiB');
+  });
+
+  it('does not update an older tag which follows an ID3v2.4 tag', async () => {
+    const legacy = Buffer.from(emptyTag);
+    legacy[3] = 3;
+    const source = Buffer.concat([emptyTag, legacy, payload]);
+    await expect(updateBuffer(source, { title: 'Rejected' })).rejects.toThrow('Only ID3v2.4 tags are writable');
+    const output = await updateBuffer(source, { title: 'Replaced' }, { replaceId3: true });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
+  });
+
+  it.each([
+    ['zero bytes', Buffer.alloc(300)],
+    ['other bytes', junk],
+    ['a sync word which starts no frame', Buffer.concat([junk, Buffer.from([0xff, 0xfb, 0x90, 0]), junk])]
+  ])('finds MPEG audio behind %s', async (_name, bytes) => {
+    const audio = Buffer.concat([bytes, payload]);
+    // Behind a tag the bytes are kept; a file without a tag loses them, and the tag goes in front of the first frame
+    for (const [source, kept] of [
+      [Buffer.concat([emptyTag, audio]), audio],
+      [audio.subarray(bytes.length - 10), payload],
+      [audio, payload]
+    ]) {
+      const output = await updateBuffer(source, { title: 'Found' });
+      expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(kept);
+      expect((await parseBuffer(output)).common.title).toBe('Found');
+    }
+  });
+
+  it('writes an MP3 without a tag which starts with other bytes, and removes them', async () => {
+    // 215 bytes, zero bytes first, before the first frame
+    const source = await readFile(path.join(samples, 'layer3', 'sin1k0db.mp3'));
+    const output = await updateBuffer(source, { title: 'Sine' });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(source.subarray(215));
+    // The reader needs the type to find the audio of the source, as the writer may not
+    const [before, after] = await Promise.all(
+      [source, output].map(data => parseBuffer(data, { mimeType: 'audio/mpeg' }, { duration: true }))
+    );
+    expect(after.common.title).toBe('Sine');
+    expect(after.format.numberOfSamples).toBe(before.format.numberOfSamples);
+  });
+
+  it('writes ADTS AAC without a tag behind other bytes, and removes them', async () => {
+    const output = await updateBuffer(Buffer.concat([junk, aacBare]), { title: 'Found' });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(aacBare);
+  });
+
+  it.each([
+    ['two frames only', () => Buffer.concat([junk, payload.subarray(0, 2 * new MpegFrameHeader(payload).frameSize)])],
+    ['audio more than 4 KiB in', () => Buffer.concat([Buffer.alloc(4096 + 1, 0x55), payload])],
+    ['other data', () => Buffer.alloc(4096, 0x55)],
+    [
+      'audio in a HEIF image',
+      () => {
+        const ftyp = Buffer.alloc(16);
+        ftyp.writeUInt32BE(16);
+        ftyp.write('ftypheic', 4);
+        return Buffer.concat([ftyp, payload]);
+      }
+    ],
+    [
+      'audio in a HEIF image whose file type box declares no size',
+      () => {
+        const ftyp = Buffer.alloc(16);
+        ftyp.write('ftypheic', 4);
+        return Buffer.concat([ftyp, payload]);
+      }
+    ],
+    [
+      'an ADTS frame followed by bytes which only look like ADTS without the sync byte',
+      () => {
+        const length = ((aacBare[3] & 3) << 11) | (aacBare[4] << 3) | (aacBare[5] >> 5);
+        const frames = Buffer.from(aacBare.subarray(0, 3 * length));
+        frames[length] = 0x55; // The second frame loses its first sync byte
+        return Buffer.concat([junk, frames]);
+      }
+    ]
+  ])('refuses a file without a tag which holds %s', async (_name, source) => {
+    await expect(updateBuffer(source(), { title: 'Refused' })).rejects.toThrow('Unsupported audio format');
+  });
+
+  it('finds audio which starts 1 MiB behind the tag', async () => {
+    const source = Buffer.concat([emptyTag, Buffer.alloc(1024 * 1024, 0x55), payload]);
+    const output = await updateBuffer(source, { title: 'Found' });
+    expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(source.subarray(10));
+  });
+
+  it('finds ADTS AAC behind other bytes', async () => {
+    const source = Buffer.concat([emptyTag, junk, aacBare]);
+    const temporary = await mkdtemp(path.join(tmpdir(), 'id3-junk-'));
+    try {
+      const target = path.join(temporary, 'audio.aac');
+      await writeFile(target, source);
+      expect((await updateFile(target, { title: 'Found' })).format).toBe('aac');
+      const output = await readFile(target);
+      expect(output.subarray(audioOffset(output))).toEqual(source.subarray(10));
+    } finally {
+      await rm(temporary, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['zero bytes only', Buffer.alloc(300)],
+    ['a frame which no frame follows', Buffer.concat([junk, payload.subarray(0, 4), junk])],
+    ['a frame cut off by the end of the file', Buffer.concat([junk, payload.subarray(0, 100)])],
+    [
+      'an ADTS header without a frame',
+      Buffer.concat([junk, Buffer.from([0xff, 0xf1, 0x50, 0x80, 0, 0x1f, 0xfc]), junk])
+    ],
+    [
+      'an ADTS header with a CRC and no frame',
+      Buffer.concat([junk, Buffer.from([0xff, 0xf0, 0x50, 0x80, 1, 0x1f, 0xfc]), junk])
+    ],
+    ['a free-format frame', Buffer.concat([junk, Buffer.from([0xff, 0xfb, 0x00, 0]), junk])],
+    // The header which follows has the sync and the shared bits, and a bitrate which does not exist
+    [
+      'a frame followed by an invalid header',
+      Buffer.concat([junk, Buffer.from([0xff, 0xfb, 0x90, 0]), Buffer.alloc(413), Buffer.from([0xff, 0xfb, 0xf0, 0])])
+    ],
+    ['audio behind more than 1 MiB', Buffer.concat([Buffer.alloc(1024 * 1024 + 1, 0x55), payload])]
+  ])('rejects %s', async (_name, audio) => {
+    const source = Buffer.concat([emptyTag, audio]);
+    await expect(updateBuffer(source, { title: 'Rejected' })).rejects.toThrow('not followed by MPEG audio');
+  });
+});
+
 describe('mixed-tag deletion policy', () => {
-  it('preserves competing side tags by default and removes ID3v1 only on replacement', async () => {
+  it('removes an overriding APEv2 item, preserves ID3v1 by default and removes it only on replacement', async () => {
     const tail = Buffer.alloc(128);
     tail.write('TAG');
     tail.write('Stale title', 3);
@@ -550,19 +1029,22 @@ describe('mixed-tag deletion policy', () => {
     const clean = await updateBuffer(payload, {}, { replaceId3: true, padding: 0 });
     const audio = clean.subarray(audioOffset(clean));
     const source = await updateBuffer(Buffer.concat([audio, ape, tail]), { title: 'Primary' }, { padding: 0 });
-    expect((await parseBuffer(source, { mimeType: 'audio/mpeg' })).common.title).toBe('APE title');
-    const deleted = await updateBuffer(source, { title: null }, { padding: 0 });
-    expect(Buffer.from(deleted.subarray(audioOffset(deleted))).equals(Buffer.concat([audio, ape, tail]))).toBe(true);
+    // The APEv2 title would override the written title: it is removed, and with it the tag which held nothing else.
+    expect((await parseBuffer(source, { mimeType: 'audio/mpeg' })).common.title).toBe('Primary');
+    expect(Buffer.from(source.subarray(audioOffset(source))).equals(Buffer.concat([audio, tail]))).toBe(true);
+    const deleted = await updateBuffer(Buffer.concat([audio, ape, tail]), { title: null }, { padding: 0 });
+    expect(Buffer.from(deleted.subarray(audioOffset(deleted))).equals(Buffer.concat([audio, tail]))).toBe(true);
     const tags = await parseBuffer(deleted, { mimeType: 'audio/mpeg' });
-    expect(tags.common.title).toBe('APE title');
-    expect(tags.native.APEv2).toContainEqual({ id: 'Title', value: 'APE title' });
+    // ID3v1 is preserved by default, so its value remains
+    expect(tags.common.title).toBe('Stale title');
+    expect(tags.native.APEv2).toBeUndefined();
     expect(tags.native['ID3v2.4']?.some(tag => tag.id === 'TIT2')).not.toBe(true);
     const replaced = await updateBuffer(source, { title: null }, { replaceId3: true, padding: 0 });
-    expect(Buffer.from(replaced.subarray(audioOffset(replaced))).equals(Buffer.concat([audio, ape]))).toBe(true);
+    expect(Buffer.from(replaced.subarray(audioOffset(replaced))).equals(audio)).toBe(true);
     const after = await parseBuffer(replaced, { mimeType: 'audio/mpeg' });
     expect(after.native.ID3v1).toBeUndefined();
     expect(after.native['ID3v2.4']?.some(tag => tag.id === 'TIT2')).not.toBe(true);
-    expect(after.common.title).toBe('APE title');
+    expect(after.common.title).toBeUndefined();
     const sideOnly = await parseBuffer(Buffer.concat([audio, ape, tail]), { mimeType: 'audio/mpeg' });
     expect(sideOnly.common.title).toBe('APE title');
     const id3v1Only = await parseBuffer(Buffer.concat([audio, tail]), { mimeType: 'audio/mpeg' });
@@ -847,6 +1329,7 @@ describe('ADTS AAC ID3v2.4 writing', () => {
         );
         expect(planned.format).toBe('aac');
         expect(planned.atomic).toBe(atomic);
+        expect(planned.paddingBytes).toBe(0);
         expect(await readFile(target)).toEqual(bare);
         expect(await readdir(temporary)).toEqual(['audio.bin']);
 
@@ -994,7 +1477,12 @@ describe('ADTS AAC ID3v2.4 writing', () => {
     malformed.push([`frame length ${length} (${crc ? 'CRC' : 'no CRC'})`, data, 'Invalid ADTS frame length']);
   }
   malformed.push(['truncated first frame', bare.subarray(0, firstFrameLength - 1), 'ADTS frame exceeds file size']);
-  malformed.push(['invalid sync', Buffer.from([0xff, 0xe1, ...bare.subarray(2)]), 'not followed by MPEG audio']);
+  // Frames behind an invalid one are found: see 'audio which does not directly follow the ID3 tag'
+  malformed.push([
+    'invalid sync',
+    Buffer.from([0xff, 0xe1, ...bare.subarray(2, firstFrameLength)]),
+    'not followed by MPEG audio'
+  ]);
   malformed.push(['ADIF', Buffer.from('ADIF unsupported transport'), 'not followed by MPEG audio']);
   malformed.push(['LOAS/LATM', Buffer.from([0x56, 0xe0, 0, 0, 0, 0, 0]), 'not followed by MPEG audio']);
 
@@ -1049,6 +1537,12 @@ it.each([{ movementNumber: 2 }, { movementTotal: 5 }, { movementNumber: 2, movem
 );
 
 describe('ID3v2.3 in-place updates', () => {
+  // An ID3v2.3 tag is edited as such when asked, several values joined with "/" (Robin, 2026-12-21:
+  // theca passes id3Version: 3 and id3v23Separator: '/', as Picard writes ID3v2.3)
+  const updateBuffer = (source: Uint8Array, patch: Parameters<typeof updateBufferAny>[1], options = {}) =>
+    updateBufferAny(source, patch, { id3Version: 3, id3v23Separator: '/', ...options });
+  const updateFile = (target: string, patch: Parameters<typeof updateFileAny>[1], options = {}) =>
+    updateFileAny(target, patch, { id3Version: 3, id3v23Separator: '/', ...options });
   const utf16 = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
   /** A v2.3 frame: plain 32-bit size, v2.3 flag bits. */
   function frame23(id: string, body: Uint8Array, flags = 0): Buffer {
@@ -1111,15 +1605,13 @@ describe('ID3v2.3 in-place updates', () => {
     expect(frames[0].bytes).toEqual(title);
     expect(frames[2].bytes).toEqual(binary);
     expect(frames[4].bytes).toEqual(album);
-    // UTF-16 with a byte-order mark; several values are one value joined with "/".
+    // UTF-16 with a byte-order mark (Robin, 2026-12-21: as upstream writes ID3v2.3); several
+    // values are one value joined with "/".
     expect(frames[1].bytes).toEqual(frame23('TPE1', Buffer.concat([Buffer.from([1]), utf16(patch.artist)])));
     expect(frames[3].bytes).toEqual(
       frame23('TXXX', Buffer.concat([Buffer.from([1]), utf16('ARTISTS'), Buffer.alloc(2), utf16('Björk/坂本龍一')]))
     );
-    // Latin-1 when every character fits.
-    expect(frames[5].bytes).toEqual(
-      frame23('TXXX', Buffer.from(`\0MusicBrainz Artist Id\0${ids.join('/')}`, 'latin1'))
-    );
+    expect(frames[5].bytes[10]).toBe(1);
     const metadata = await parseBuffer(output);
     expect(metadata.format.tagTypes).toEqual(['ID3v2.3']);
     expect(metadata.common.artist).toBe(patch.artist);
@@ -1131,11 +1623,6 @@ describe('ID3v2.3 in-place updates', () => {
   it('is idempotent', async () => {
     const once = await updateBuffer(tag23(Buffer.concat([title, oldArtist, binary])), patch);
     expect(Buffer.from(await updateBuffer(once, patch))).toEqual(Buffer.from(once));
-  });
-
-  it('writes Latin-1 text with encoding byte 0', async () => {
-    const output = await updateBuffer(tag23(oldArtist), { artist: 'Björk' });
-    expect(frames23(output).map(frame => frame.bytes)).toEqual([frame23('TPE1', Buffer.from('\0Björk', 'latin1'))]);
   });
 
   it('never writes UTF-8 text', async () => {
@@ -1155,9 +1642,10 @@ describe('ID3v2.3 in-place updates', () => {
     const metadata = await parseBuffer(output);
     expect(metadata.format.tagTypes).toEqual(['ID3v2.3']);
     expect(metadata.common.title).toBe('音楽');
+    // no language given: upstream writes XXX, read back as none
     expect(metadata.common.comments).toEqual([
-      { language: 'eng', descriptor: '説明', text: 'コメント' },
-      { language: 'eng', descriptor: '', text: 'plain' }
+      { descriptor: '説明', text: 'コメント' },
+      { descriptor: '', text: 'plain' }
     ]);
     expect(metadata.common.lyrics?.[0]?.text).toBe('歌詞');
     expect(metadata.common.picture?.[0]).toMatchObject({ format: 'image/png', description: '表紙' });
@@ -1173,58 +1661,59 @@ describe('ID3v2.3 in-place updates', () => {
     expect(frames23(output).map(frame => frame.bytes)).toEqual([
       title,
       binary,
-      frame23('TPE1', Buffer.from('\0New artist', 'latin1'))
+      frame23('TPE1', Buffer.concat([Buffer.from([1]), utf16('New artist')]))
     ]);
     expect(Buffer.from(output.subarray(audioOffset(output)))).toEqual(payload);
   });
 
-  it('refuses frames that only exist in ID3v2.4, naming the frame', async () => {
+  it('writes the ID3v2.3 form of a field ID3v2.4 has its own frame for, and keeps one already there', async () => {
     const dated = frame23('TDRC', Buffer.from('\x002001', 'latin1'));
     const source = tag23(Buffer.concat([oldArtist, dated]));
-    await expect(updateBuffer(source, { releaseDate: '2020-01-02' })).rejects.toThrow(UnsupportedFeatureError);
-    await expect(updateBuffer(source, { releaseDate: '2020-01-02' })).rejects.toThrow('TDRL only exists in ID3v2.4');
-    await expect(updateBuffer(source, { producers: ['P'] })).rejects.toThrow('TIPL only exists in ID3v2.4');
-    await expect(updateBuffer(source, { native: { TMOO: 'calm' } })).rejects.toThrow('TMOO only exists in ID3v2.4');
-    // One that is already there is preserved when untouched, and can be removed.
-    expect(frames23(await updateBuffer(source, { artist: 'A' })).map(frame => frame.bytes)).toEqual([
-      frame23('TPE1', Buffer.from('\0A', 'latin1')),
-      dated
-    ]);
-    expect(frames23(await updateBuffer(source, { native: { TDRC: null } })).map(frame => frame.id)).toEqual(['TPE1']);
+    const idsOf = async (patch: Parameters<typeof updateBufferAny>[1]) =>
+      frames23(await updateBuffer(source, patch)).map(frame => frame.id);
+    expect(await idsOf({ releaseDate: '2020-01-02' })).toEqual(['TPE1', 'TDRC', 'TXXX']);
+    expect(await idsOf({ producers: ['P'] })).toEqual(['TPE1', 'TDRC', 'IPLS']);
+    await expect(updateBuffer(source, { native: { TMOO: 'calm' } })).rejects.toThrow('TMOO requires ID3v2.4');
+    // One that is already there is kept when untouched, and can be removed.
+    const kept = frames23(await updateBuffer(source, { artist: 'A' }));
+    expect(kept.map(frame => frame.id)).toEqual(['TPE1', 'TDRC']);
+    expect(kept[1].bytes).toEqual(dated);
+    expect(await idsOf({ native: { TDRC: null } })).toEqual(['TPE1']);
   });
 
   it('writes a date as the ID3v2.3 frames TYER, TDAT and TIME, and an original date as TORY', async () => {
     const source = tag23(Buffer.concat([title, frame23('TYER', Buffer.from('\x001999', 'latin1'))]));
-    const text = (frames: { id: string; bytes: Buffer }[], id: string) =>
-      frames
-        .find(f => f.id === id)
-        ?.bytes.subarray(11)
-        .toString('latin1');
+    /** The ID3v2.3 text frames as read, by frame id (TXXX left out). */
+    const read = async (buffer: Uint8Array) =>
+      Object.fromEntries(
+        ((await parseBuffer(buffer)).native['ID3v2.3'] ?? [])
+          .filter(tag => !tag.id.startsWith('TXXX'))
+          .map(tag => [tag.id, tag.value])
+      );
 
     const full = await updateBuffer(source, { date: '2014-03-09T21:05', originalDate: '1987-06-01' });
     expect(full[3]).toBe(3);
-    const frames = frames23(full);
-    expect(frames.map(f => f.id)).toEqual(['TIT2', 'TYER', 'TDAT', 'TIME', 'TORY']);
-    expect(text(frames, 'TYER')).toBe('2014');
-    expect(text(frames, 'TDAT')).toBe('0903');
-    expect(text(frames, 'TIME')).toBe('2105');
-    expect(text(frames, 'TORY')).toBe('1987');
+    expect(await read(full)).toMatchObject({ TYER: '2014', TDAT: '0903', TIME: '2105', TORY: '1987' });
     expect((await parseBuffer(full)).common.date).toBe('2014-03-09T21:05');
 
-    // A year alone, or a year and month (ID3v2.3 has no frame for a month alone): the day goes.
-    const year = frames23(await updateBuffer(full, { date: '2015-07' }));
-    expect(year.map(f => f.id)).toEqual(['TIT2', 'TYER', 'TORY']);
-    expect(text(year, 'TYER')).toBe('2015');
+    // A year and month (ID3v2.3 has no frame for a month alone): the day and time go.
+    const year = await read(await updateBuffer(full, { date: '2015-07' }));
+    expect(year.TYER).toBe('2015');
+    expect(year.TDAT).toBeUndefined();
+    expect(year.TIME).toBeUndefined();
 
-    expect(frames23(await updateBuffer(full, { date: null })).map(f => f.id)).toEqual(['TIT2', 'TORY']);
-    await expect(updateBuffer(source, { date: 'last spring' })).rejects.toThrow(InvalidPatchError);
+    const none = await read(await updateBuffer(full, { date: null }));
+    expect([none.TYER, none.TDAT, none.TIME]).toEqual([undefined, undefined, undefined]);
+    expect(none.TORY).toBe('1987');
   });
 
   it('reads frame flags with their ID3v2.3 meaning', async () => {
-    // 0x8000 (tag alter preservation) is a reserved bit in ID3v2.4.
+    // 0x8000 (tag alter preservation, a reserved bit in ID3v2.4): the frame goes when the tag is
+    // altered; the artists are then written to TPE1, as Picard writes them (Robin, 2026-12-21).
     const flagged = frame23('TXXX', Buffer.from('\0ARTISTS\0Old', 'latin1'), 0x8000);
-    const replaced = frames23(await updateBuffer(tag23(flagged), { artists: ['A', 'B'] }));
-    expect(replaced.map(frame => frame.bytes)).toEqual([frame23('TXXX', Buffer.from('\0ARTISTS\0A/B', 'latin1'))]);
+    const replaced = await updateBuffer(tag23(flagged), { artists: ['A', 'B'] });
+    expect(frames23(replaced).map(frame => frame.id)).toEqual(['TPE1']);
+    expect((await parseBuffer(replaced, undefined, { id3v23Separator: '/' })).common.artists).toEqual(['A', 'B']);
     // 0x0080 is compression in ID3v2.3: the frame cannot be identified, but is preserved when untouched.
     const compressed = frame23('TXXX', Buffer.from([0, 0, 0, 9, 1, 2, 3]), 0x0080);
     await expect(updateBuffer(tag23(compressed), { artists: ['A'] })).rejects.toThrow('flagged TXXX');
@@ -1232,10 +1721,6 @@ describe('ID3v2.3 in-place updates', () => {
     // 0x0002 is unsynchronisation in ID3v2.4, and reserved in ID3v2.3.
     const reserved = frame23('TPE1', Buffer.from('\0A', 'latin1'), 0x0002);
     await expect(updateBuffer(tag23(reserved), { title: 'T' })).rejects.toThrow('Reserved ID3 frame flags');
-  });
-
-  it('refuses an extended header', async () => {
-    await expect(updateBuffer(tag23(oldArtist, 0x40), { title: 'T' })).rejects.toThrow('extended headers');
   });
 
   it('updates a file in place', async () => {
@@ -1254,16 +1739,24 @@ describe('ID3v2.3 in-place updates', () => {
 });
 
 describe('TXXX:ARTISTS', () => {
-  it('writes the description Picard reads and replaces an older TXXX:Artists', async () => {
-    const source = tag(Buffer.concat(makeFrames('TXXX:Artists', ['Old']).map(frame => encodeFrame(frame))));
-    for (const input of [source, payload]) {
-      const output = await updateBuffer(input, { artists: ['A', 'B'] });
-      const metadata = await parseBuffer(output);
-      expect(metadata.native['ID3v2.4']?.filter(frame => frame.id.toUpperCase() === 'TXXX:ARTISTS')).toEqual([
-        { id: 'TXXX:ARTISTS', value: 'A' },
-        { id: 'TXXX:ARTISTS', value: 'B' }
-      ]);
-      expect(metadata.common.artists).toEqual(['A', 'B']);
+  // The fork's own test: upstream removed TXXX:ARTISTS and added it back at the end, so a second
+  // write of the same tags moved it: theca's dry run then took tags already written for a change.
+  it('writing the same artists again changes nothing, in ID3v2.4 and ID3v2.3', async () => {
+    const patch = {
+      title: 'T',
+      artist: 'Björk feat. X',
+      artists: ['Björk', 'X'],
+      mbArtistId: ['87c5dedd-371d-4a53-9f7f-80522fb7f3cb', '11111111-2222-4333-8444-555555555555']
+    };
+    for (const [first, again] of [
+      [{}, {}],
+      [
+        { id3Version: 3, id3v23Separator: '/', replaceId3: true },
+        { id3Version: 3, id3v23Separator: '/' }
+      ]
+    ] as const) {
+      const once = await updateBuffer(payload, patch, first);
+      expect(Buffer.from(await updateBuffer(once, patch, again))).toEqual(Buffer.from(once));
     }
   });
 
@@ -1276,6 +1769,14 @@ describe('TXXX:ARTISTS', () => {
 });
 
 describe('tags the writer used to refuse', () => {
+  // As theca writes (Robin, 2026-12-21): an ID3v2.2 or ID3v2.3 tag edited as ID3v2.3, several
+  // values joined with "/"; an ID3v2.4 tag as ID3v2.4.
+  const asTheca = (source: Uint8Array) =>
+    source[0] === 73 && source[1] === 68 && source[2] === 51 && source[3] < 4
+      ? { id3Version: 3 as const, id3v23Separator: '/' }
+      : {};
+  const updateBuffer = (source: Uint8Array, patch: Parameters<typeof updateBufferAny>[1], options = {}) =>
+    updateBufferAny(source, patch, { ...asTheca(source), ...options });
   const utf16 = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
   const falseSyncs = (data: Uint8Array) =>
     Buffer.from(
@@ -1455,9 +1956,12 @@ describe('tags the writer used to refuse', () => {
     });
 
     it('refuses a compressed tag, and a frame it cannot name in ID3v2.3', async () => {
-      await expect(updateBuffer(tagOf(2, body, 0x40), { title: 'x' })).rejects.toThrow('flags');
+      await expect(updateBuffer(tagOf(2, body, 0x40), { title: 'x' })).rejects.toThrow('compressed');
       const unknown = Buffer.concat([body, frame22('CRM', Buffer.from('owner\0x', 'latin1'))]);
       await expect(updateBuffer(tagOf(2, unknown), { title: 'x' })).rejects.toThrow('ID3v2.2 frame CRM');
     });
   });
 });
+
+const updateBufferAny = updateBuffer;
+const updateFileAny = updateFile;

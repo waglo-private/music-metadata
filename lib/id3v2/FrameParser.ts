@@ -1,13 +1,13 @@
-import initDebug from 'debug';
+import { createDebug } from 'obug';
 import * as Token from 'token-types';
-import { defaultMaxMetadataEntries } from '../common/Allocation.js';
+import { countMetadataEntries, defaultMaxMetadataEntries } from '../common/Allocation.js';
 import type { IWarningCollector } from '../common/MetadataCollector.js';
 import * as util from '../common/Util.js';
 import { decodeUintBE } from '../common/Util.js';
 import { Genres } from '../id3v1/ID3v1Parser.js';
 import { makeUnexpectedFileContentError } from '../ParseError.js';
 import type { IComment, ILyricsTag } from '../type.js';
-import { getFrameHeaderLength, readFrameHeader } from './FrameHeader.js';
+import { getFrameHeaderLength, readFrameHeader, stripFrameInfo } from './FrameHeader.js';
 import { ChapterInfo, type IChapterInfo } from './ID3v2ChapterToken.js';
 import {
   AttachedPictureType,
@@ -18,7 +18,7 @@ import {
   TextHeader
 } from './ID3v2Token.js';
 
-const debug = initDebug('music-metadata:id3v2:frame-parser');
+const debug = createDebug('music-metadata:id3v2:frame-parser');
 
 interface IPicture {
   type?: string;
@@ -78,12 +78,17 @@ export type TableOfContents = {
 const defaultEnc = 'latin1'; // latin1 == iso-8859-1;
 const urlEnc: ITextEncoding = { encoding: defaultEnc, bom: false };
 
+/** Element ID of a chapter or table of contents: Latin-1, in which the bytes of a byte order mark are characters. */
+function elementId(bytes: Uint8Array): string {
+  return new Token.StringType(bytes.length, defaultEnc).get(bytes, 0);
+}
+
 export function parseGenre(origVal: string, maxEntries = defaultMaxMetadataEntries): string[] {
   // match everything inside parentheses
   const genres: string[] = [];
   const addGenre = (value: string): void => {
     if (genres.length >= maxEntries) {
-      throw new Id3v2ContentError(`TCON value count ${genres.length + 1} exceeds entry limit ${maxEntries}`);
+      throw new Id3v2LimitError(`TCON value count ${genres.length + 1} exceeds entry limit ${maxEntries}`);
     }
     genres.push(value);
   };
@@ -137,8 +142,73 @@ function parseGenreCode(code: string): string | undefined {
   }
 }
 
+/** Text frames of which ID3v2.2 and ID3v2.3 hold the values in one string, with a separator */
+const separatedFrames = new Set([
+  /* v2.3: */ 'TPE1',
+  'TPE2',
+  'TPE3',
+  'TPE4',
+  'TCOM',
+  'TEXT',
+  'TOLY',
+  'TOPE',
+  /* v2.2: */ 'TP1',
+  'TCM',
+  'TXT',
+  'TOA',
+  'TOL',
+  'TSRC',
+  // Retain legacy support for nonstandard slash-separated credits.
+  'IPL',
+  'IPLS'
+]);
+
+/**
+ * Descriptions of the user defined text frames which hold such a list, as Picard writes them.
+ * Other TXXX text (XML, URLs, paths, etc.) is preserved.
+ * https://picard-docs.musicbrainz.org/en/v2.13/config/options_tags_compatibility_id3.html
+ */
+const separatedUserFrames = new Set([
+  'ARTISTS',
+  'ALBUMARTISTS',
+  'MUSICBRAINZ ARTIST ID',
+  'MUSICBRAINZ COMPOSER ID',
+  'MUSICBRAINZ ORIGINAL ARTIST ID',
+  'MUSICBRAINZ ALBUM ARTIST ID',
+  'MUSICBRAINZ ALBUM TYPE',
+  'ISRC'
+]);
+
+/** Lists which are only separated by an explicit `id3v23Separator`: by default, such as for `AC/DC`, the text is kept whole */
+const explicitlySeparated = new Set(['TPE2', 'TPE3', 'TPE4', 'TP1', 'TCM', 'TXT', 'TOA', 'TOL']);
+
+/**
+ * Separator of the values of an ID3v2.2 or ID3v2.3 text frame
+ * @param separator `id3v23Separator`, if it is set
+ * @returns '' if the frame holds its text as one value
+ */
+export function getListSeparator(id: string, description: string, separator: string | undefined): string {
+  if (!isSeparatedList(id, description)) {
+    return '';
+  }
+  return (
+    separator ??
+    (explicitlySeparated.has(id) || (id.startsWith('TX') && description.toUpperCase() === 'ALBUMARTISTS') ? '' : '/')
+  );
+}
+
+/** Whether `id3v23Separator` separates the values of an ID3v2.2 or ID3v2.3 frame */
+export function isSeparatedList(id: string, description = ''): boolean {
+  return (
+    separatedFrames.has(id) || ((id === 'TXXX' || id === 'TXX') && separatedUserFrames.has(description.toUpperCase()))
+  );
+}
+
 export class FrameParser {
   private embeddedFrameDepth = 0;
+
+  /** Entries of the frames which are embedded in this frame */
+  private embeddedEntries = 0;
   private major: ID3v2MajorVersion;
 
   private warningCollector: IWarningCollector;
@@ -151,7 +221,9 @@ export class FrameParser {
   constructor(
     major: ID3v2MajorVersion,
     warningCollector: IWarningCollector,
-    private readonly maxEntries = defaultMaxMetadataEntries
+    private readonly maxEntries = defaultMaxMetadataEntries,
+    /** Separator of the values of an ID3v2.2 or ID3v2.3 list frame; '' keeps the text as one value */
+    private readonly id3v23Separator?: string
   ) {
     this.major = major;
     this.warningCollector = warningCollector;
@@ -159,11 +231,15 @@ export class FrameParser {
 
   private readonly validateTextValues = (count: number, context: string): void => {
     if (count > this.maxEntries) {
-      throw new Id3v2ContentError(`${context} value count ${count} exceeds entry limit ${this.maxEntries}`);
+      throw new Id3v2LimitError(`${context} value count ${count} exceeds entry limit ${this.maxEntries}`);
     }
   };
 
   public readData(uint8Array: Uint8Array, type: string, includeCovers: boolean) {
+    if (this.embeddedFrameDepth === 0) {
+      // A parser can read the frames of several tags
+      this.embeddedEntries = 0;
+    }
     if (uint8Array.length === 0) {
       if (type === 'CHAP' || type === 'CTOC') {
         throw new Id3v2ContentError(`Truncated ${type} header`);
@@ -178,8 +254,8 @@ export class FrameParser {
     const nullTerminatorLength = FrameParser.getNullTerminatorLength(encoding);
     let fzero: number;
 
-    debug(`Parsing tag type=${type}, encoding=${encoding}, bom=${bom}`);
-    switch (type !== 'TXXX' && type[0] === 'T' ? 'T*' : type) {
+    debug('Parsing tag type=%s, encoding=%s, bom=%s', type, encoding, bom);
+    switch (type !== 'TXXX' && type !== 'TXX' && type[0] === 'T' ? 'T*' : type) {
       case 'T*': // 4.2.1. Text information frames - details
       case 'GRP1': // iTunes-specific ID3v2 grouping field
       case 'GP1': // iTunes-specific ID3v2.2 grouping field
@@ -191,7 +267,7 @@ export class FrameParser {
       case 'PCST': {
         let text: string;
         try {
-          text = FrameParser.trimNullPadding(util.decodeString(uint8Array.subarray(1), encoding));
+          text = FrameParser.trimNullPadding(FrameParser.decodeText(uint8Array.subarray(1), encoding));
         } catch (error) {
           if (error instanceof Error) {
             this.warningCollector.addWarning(
@@ -221,8 +297,11 @@ export class FrameParser {
           case 'TOLY':
           case 'TOPE':
           case 'TPE1':
+          case 'TPE2':
+          case 'TPE3':
+          case 'TPE4':
           case 'TSRC':
-            // id3v2.3 defines that TCOM, TEXT, TOLY, TOPE & TPE1 values are separated by /
+            // id3v2.3 defines that TCOM, TEXT, TOLY, TOPE & TPE1 values are separated by /; Picard does so for TPE2-TPE4
             output = this.splitValue(type, text);
             break;
           case 'TCO':
@@ -244,21 +323,29 @@ export class FrameParser {
             output = Array.isArray(output) && output[0] === '' ? 1 : 0;
             break;
           default:
-            output = this.major >= 4 ? this.splitValue(type, text) : [text];
+            // ID3v2.3 has no separator for these: TagLib and this writer use the NUL separator of ID3v2.4
+            output = this.splitValue(type, text);
         }
         break;
       }
 
+      case 'TXX': // v2.2: User defined text information frame
       case 'TXXX': {
-        const idAndData = FrameParser.readIdentifierAndData(uint8Array.subarray(1), encoding);
-        output = {
-          description: idAndData.id,
-          text: this.splitValue(
-            type,
-            FrameParser.trimNullPadding(util.decodeString(idAndData.data, encoding)),
-            idAndData.id
-          )
-        };
+        let description: string;
+        let text: string;
+        try {
+          const idAndData = FrameParser.readIdentifierAndData(uint8Array.subarray(1), encoding);
+          description = idAndData.id;
+          text = FrameParser.trimNullPadding(FrameParser.decodeText(idAndData.data, encoding));
+        } catch (error) {
+          // As for other text frames: the frame is skipped, the rest of the tag is read
+          this.warningCollector.addWarning(
+            `id3v2.${this.major} type=${type} header has invalid string value: ${(error as Error).message}`
+          );
+          output = null;
+          break;
+        }
+        output = { description, text: this.splitValue(type, text, description) };
         break;
       }
 
@@ -304,12 +391,16 @@ export class FrameParser {
         break;
 
       case 'SYLT': {
+        if (uint8Array.length < SyncTextHeader.len) {
+          this.warningCollector.addWarning(`id3v2.${this.major} type=${type} frame has a truncated header`);
+          break;
+        }
         const syltHeader = SyncTextHeader.get(uint8Array, 0);
         uint8Array = uint8Array.subarray(SyncTextHeader.len);
 
         const result: ILyricsTag = {
           descriptor: '',
-          language: syltHeader.language,
+          ...(syltHeader.language === undefined ? {} : { language: syltHeader.language }),
           contentType: syltHeader.contentType,
           timeStampFormat: syltHeader.timeStampFormat,
           syncText: []
@@ -321,6 +412,10 @@ export class FrameParser {
           uint8Array = uint8Array.subarray(nullStr.len);
 
           if (readSyllables) {
+            if (uint8Array.length < Token.UINT32_BE.len) {
+              this.warningCollector.addWarning(`id3v2.${this.major} type=${type} frame has a truncated timestamp`);
+              break;
+            }
             this.validateTextValues(result.syncText.length + 1, 'SYLT');
             const timestamp = Token.UINT32_BE.get(uint8Array, 0);
             uint8Array = uint8Array.subarray(Token.UINT32_BE.len);
@@ -350,7 +445,7 @@ export class FrameParser {
         const textStr = FrameParser.readNullTerminatedString(uint8Array.subarray(offset), textHeader.encoding);
 
         const comments: IComment = {
-          language: textHeader.language,
+          ...(textHeader.language === undefined ? {} : { language: textHeader.language }),
           descriptor: descriptorStr.text,
           text: textStr.text
         };
@@ -424,7 +519,13 @@ export class FrameParser {
         break;
       }
 
-      // W-Frames:
+      // W-Frames, with the ID3v2.2 identifiers:
+      case 'WAF':
+      case 'WAR':
+      case 'WAS':
+      case 'WCM':
+      case 'WCP':
+      case 'WPB':
       case 'WCOM':
       case 'WCOP':
       case 'WOAF':
@@ -437,6 +538,7 @@ export class FrameParser {
         output = FrameParser.readNullTerminatedString(uint8Array, urlEnc).text;
         break;
 
+      case 'WXX':
       case 'WXXX': {
         // [encoding] <description> 0x00/0x00 0x00 <url>
         const encoding = TextEncodingToken.get(uint8Array, 0);
@@ -482,7 +584,7 @@ export class FrameParser {
         }
 
         const chapter: Chapter = {
-          label: util.decodeString(uint8Array.subarray(0, fzero), defaultEnc),
+          label: elementId(uint8Array.subarray(0, fzero)),
           info: ChapterInfo.get(uint8Array, fzero + 1),
           frames: this.readEmbeddedFrames(uint8Array, fzero + 1 + ChapterInfo.len, includeCovers)
         };
@@ -504,7 +606,7 @@ export class FrameParser {
         if (length - idEnd - 1 < 2) {
           throw new Id3v2ContentError('Truncated CTOC header');
         }
-        const label = util.decodeString(uint8Array.subarray(0, idEnd), defaultEnc);
+        const label = elementId(uint8Array.subarray(0, idEnd));
         offset = idEnd + 1;
 
         // Flags
@@ -520,7 +622,7 @@ export class FrameParser {
           if (end < 0) {
             throw new Id3v2ContentError('Truncated CTOC child element ID');
           }
-          const childId = util.decodeString(uint8Array.subarray(offset, end), defaultEnc);
+          const childId = elementId(uint8Array.subarray(offset, end));
           childElementIds.push(childId);
           offset = end + 1;
         }
@@ -563,14 +665,27 @@ export class FrameParser {
       if (this.embeddedFrameDepth >= 32) {
         throw new Id3v2ContentError('Embedded ID3v2 frame nesting exceeds limit 32');
       }
+      const body = data.subarray(offset, offset + frame.length);
+      if (frame.flags?.format.compression || frame.flags?.format.encryption) {
+        this.warningCollector.addWarning(`Compressed or encrypted embedded ID3v2 frame ${frame.id} skipped`);
+        offset += frame.length;
+        continue;
+      }
       ++this.embeddedFrameDepth;
+      const counted = this.embeddedEntries;
       let value: unknown;
       try {
-        value = this.readData(data.subarray(offset, offset + frame.length), frame.id, includeCovers);
+        value = this.readData(stripFrameInfo(body, frame.flags, this.major), frame.id, includeCovers);
       } finally {
         --this.embeddedFrameDepth;
       }
       offset += frame.length;
+      // Count while decoding, as a chapter is held as a whole. This holds the frames of an embedded chapter.
+      this.embeddedEntries = counted + countMetadataEntries(value);
+      const limit = Math.max(this.maxEntries, defaultMaxMetadataEntries);
+      if (this.embeddedEntries > limit) {
+        throw new Id3v2LimitError(`Embedded frame value count exceeds limit ${limit}`);
+      }
       frames.set(frame.id, value);
     }
     return frames;
@@ -621,7 +736,7 @@ export class FrameParser {
         break;
       }
       const names = util.splitText(people, ',', 'people-list', this.validateTextValues, { keepEmpty: true });
-      roles.set(role, (roles.get(role) ?? []).concat(names));
+      roles.set(role, (roles.get(role) ?? []).concat(FrameParser.trimArray(names)));
     }
     return Object.fromEntries(roles);
   }
@@ -644,43 +759,13 @@ export class FrameParser {
         if (tag !== 'IPL' && tag !== 'IPLS') {
           this.warningCollector.addWarning(`ID3v2.${this.major} ${tag} uses non standard null-separator.`);
         }
-      } else if (
-        [
-          /* v2.3: */ 'TPE1',
-          'TPE2',
-          'TPE3',
-          'TPE4',
-          'TCOM',
-          'TEXT',
-          'TOLY',
-          'TOPE',
-          /* v2.2: */ 'TP1',
-          'TCM',
-          'TXT',
-          'TOA',
-          'TOL',
-          'TSRC',
-          // Retain legacy support for nonstandard slash-separated credits.
-          'IPL',
-          'IPLS'
-        ].includes(tag) ||
-        // Preserve arbitrary TXXX text (XML, URLs, paths, etc.). Only known list
-        // descriptions retain compatibility with Picard's legacy '/' separator.
-        // https://picard-docs.musicbrainz.org/en/v2.13/config/options_tags_compatibility_id3.html
-        (tag === 'TXXX' &&
-          [
-            'ARTISTS',
-            'MUSICBRAINZ ARTIST ID',
-            'MUSICBRAINZ COMPOSER ID',
-            'MUSICBRAINZ ORIGINAL ARTIST ID',
-            'MUSICBRAINZ ALBUM ARTIST ID',
-            'MUSICBRAINZ ALBUM TYPE',
-            'ISRC'
-          ].includes(description.toUpperCase()))
-      ) {
-        // note that field Genre (TCON/TCO) is NOT in this list:
+      } else {
+        // note that field Genre (TCON/TCO) has no separator:
         // a genre like "Duo Cello/Piano" must stay intact
-        values = util.splitText(text, '/', tag, this.validateTextValues, { keepEmpty: true });
+        const separator = getListSeparator(tag, description, this.id3v23Separator);
+        if (separator !== '') {
+          values = util.splitText(text, separator, tag, this.validateTextValues, { keepEmpty: true });
+        }
       }
     } else {
       values = util.splitText(text, '\0', tag, this.validateTextValues, { keepEmpty: true });
@@ -708,12 +793,22 @@ export class FrameParser {
     return { id: idStr.text, data: uint8Array.subarray(idStr.len) };
   }
 
+  /** Decode the text of a text frame, which can hold several strings, each with its own byte order mark */
+  private static decodeText(uint8Array: Uint8Array, encoding: util.StringEncoding): string {
+    return encoding === 'utf-16le' || encoding === 'utf-16be'
+      ? util.decodeUtf16Strings(uint8Array, encoding)
+      : util.decodeString(uint8Array, encoding);
+  }
+
   private static getNullTerminatorLength(enc: util.StringEncoding): number {
     return enc.startsWith('utf-16') ? 2 : 1;
   }
 }
 
 export class Id3v2ContentError extends makeUnexpectedFileContentError('id3v2') {}
+
+/** The tag exceeds a limit, such as `maxMetadataEntries`; it is not malformed */
+export class Id3v2LimitError extends Id3v2ContentError {}
 
 function makeUnexpectedMajorVersionError(majorVer: number) {
   throw new Id3v2ContentError(`Unexpected majorVer: ${majorVer}`);

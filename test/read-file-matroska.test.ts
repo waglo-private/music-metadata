@@ -269,6 +269,58 @@ describe('Matroska formats', () => {
       assert.isUndefined(format.overallBitrate);
     });
 
+    describe('bitrate without statistics', () => {
+      const audio = (id: number) => track(id, mm.TrackType.audio, element('e1'));
+      const info = element('1549a966', float('4489', 2000));
+      const cluster = element('1f43b675', element('a3', new Uint8Array(997)));
+
+      it('follows from the size of the clusters', async () => {
+        const format = await parseElements(info, element('1654ae6b', audio(1)), cluster, cluster);
+        // The payload of two clusters, in 2 seconds
+        const bitrate = element('a3', new Uint8Array(997)).length * 8;
+        assert.strictEqual(format.bitrate, bitrate);
+        assert.strictEqual(format.trackInfo[0].bitrate, bitrate);
+      });
+
+      it('is unknown when the clusters hold several tracks', async () => {
+        const format = await parseElements(info, element('1654ae6b', audio(1), audio(2)), cluster);
+        assert.isUndefined(format.bitrate);
+        assert.isUndefined(format.trackInfo[0].bitrate);
+      });
+
+      it('is unknown when a track is ignored', async () => {
+        const incomplete = element('ae', uint('d7', 2), uint('83', mm.TrackType.video));
+        const format = await parseElements(info, element('1654ae6b', audio(1), incomplete), cluster);
+        assert.lengthOf(format.trackInfo, 1);
+        assert.isUndefined(format.bitrate);
+      });
+
+      it('is unknown when the file ends between two clusters', async () => {
+        const segment = element('18538067', info, element('1654ae6b', audio(1)), cluster, cluster);
+        const data = Buffer.concat([element('1a45dfa3', text('4282', 'matroska')), segment]);
+        const { format } = await mm.parseBuffer(data.subarray(0, -cluster.length), 'video/x-matroska');
+        assert.strictEqual(format.duration, 2);
+        assert.isUndefined(format.bitrate);
+      });
+
+      it('replaces a bitrate of zero from the statistics', async () => {
+        const uid = Uint8Array.from([1]);
+        const format = await parseElements(
+          info,
+          element('1654ae6b', track(1, mm.TrackType.audio, element('73c5', uid), element('e1'))),
+          element('1254c367', statistics(uid, { DURATION: '00:00:02.000', NUMBER_OF_BYTES: '0' })),
+          cluster
+        );
+        assert.isAbove(format.bitrate!, 0);
+        assert.strictEqual(format.trackInfo[0].bitrate, format.bitrate);
+      });
+
+      it('is unknown when a cluster is cut off', async () => {
+        const format = await parseElements(info, element('1654ae6b', audio(1)), cluster.subarray(0, -10));
+        assert.isUndefined(format.bitrate);
+      });
+    });
+
     it('ignores statistics targeting all tracks or an unknown track UID', async () => {
       const format = await parseElements(
         element('1654ae6b', track(1, mm.TrackType.video, uint('73c5', 1), element('e0'))),
@@ -503,6 +555,105 @@ describe('Matroska formats', () => {
       });
       return { ...sample, tokenizer };
     }
+
+    it('goes to the nearest indexed element when the Seek entries are not in file order', async () => {
+      const header = element('1a45dfa3', element('4282', Buffer.from('matroska')));
+      const cluster = element('1f43b675', new Uint8Array([1, 2, 3]));
+      const tracks = element(
+        '1654ae6b',
+        element(
+          'ae',
+          element('d7', new Uint8Array([1])),
+          element('83', new Uint8Array([1])),
+          element('86', Buffer.from('V_VP8'))
+        )
+      );
+      const cues = element('1c53bb6b');
+      const seek = (id: string, position: number): Buffer => {
+        const offset = Buffer.alloc(2);
+        offset.writeUInt16BE(position);
+        return element('4dbb', element('53ab', Buffer.from(id, 'hex')), element('53ac', offset));
+      };
+      // Cues is listed before Tracks, although Tracks comes first in the file; an entry without a position is ignored.
+      const seekHead = (tracksAt: number, cuesAt: number) =>
+        element(
+          '114d9b74',
+          element('4dbb', element('53ab', Buffer.from('1549a966', 'hex'))),
+          seek('1c53bb6b', cuesAt),
+          seek('1654ae6b', tracksAt)
+        );
+      const tracksAt = seekHead(0, 0).length + cluster.length;
+      const segment = element('18538067', seekHead(tracksAt, tracksAt + tracks.length), cluster, tracks, cues);
+      const { format } = await parseFromTokenizer(fromBuffer(Buffer.concat([header, segment])), { mkvUseIndex: true });
+      assert.isTrue(format.hasVideo, 'format.hasVideo');
+    });
+
+    it('combines the entries of two SeekHead elements', async () => {
+      const header = element('1a45dfa3', element('4282', Buffer.from('matroska')));
+      const cluster = element('1f43b675', new Uint8Array([1, 2, 3]));
+      const tracks = element(
+        '1654ae6b',
+        element(
+          'ae',
+          element('d7', new Uint8Array([1])),
+          element('83', new Uint8Array([1])),
+          element('86', Buffer.from('V_VP8'))
+        )
+      );
+      const seekHead = (...entries: [id: string, position: number][]): Buffer =>
+        element(
+          '114d9b74',
+          ...entries.map(([id, position]) => {
+            const offset = Buffer.alloc(2);
+            offset.writeUInt16BE(position);
+            return element('4dbb', element('53ab', Buffer.from(id, 'hex')), element('53ac', offset));
+          })
+        );
+      // RFC 9559, section 6.3: the first SeekHead refers to the second one, which only lists Clusters.
+      const first = (secondAt: number, tracksAt: number) => seekHead(['114d9b74', secondAt], ['1654ae6b', tracksAt]);
+      const second = (clusterAt: number) => seekHead(['1f43b675', clusterAt]);
+      const secondAt = first(0, 0).length;
+      const tracksAt = secondAt + second(0).length + cluster.length;
+      const segment = element(
+        '18538067',
+        first(secondAt, tracksAt),
+        second(tracksAt + tracks.length),
+        cluster,
+        tracks,
+        cluster
+      );
+      const { format } = await parseFromTokenizer(fromBuffer(Buffer.concat([header, segment])), { mkvUseIndex: true });
+      assert.isTrue(format.hasVideo, 'format.hasVideo');
+    });
+
+    it('ignores SeekHead elements beyond the maximum of two', async () => {
+      const header = element('1a45dfa3', element('4282', Buffer.from('matroska')));
+      const empty = element('114d9b74');
+      const cluster = element('1f43b675', new Uint8Array([1, 2, 3]));
+      const unindexedTags = tags('TITLE', 'Unindexed title');
+      const seekHead = (tagsAt: number): Buffer => {
+        const offset = Buffer.alloc(2);
+        offset.writeUInt16BE(tagsAt);
+        return element(
+          '114d9b74',
+          element('4dbb', element('53ab', Buffer.from('1254c367', 'hex')), element('53ac', offset))
+        );
+      };
+      // Using the third SeekHead would skip the unindexed tags.
+      const third = seekHead(2 * empty.length + seekHead(0).length + cluster.length + unindexedTags.length);
+      const segment = element(
+        '18538067',
+        empty,
+        empty,
+        third,
+        cluster,
+        unindexedTags,
+        tags('ARTIST', 'Indexed artist')
+      );
+      const { common } = await parseFromTokenizer(fromBuffer(Buffer.concat([header, segment])), { mkvUseIndex: true });
+      assert.strictEqual(common.title, 'Unindexed title');
+      assert.strictEqual(common.artist, 'Indexed artist');
+    });
 
     it('resolves index positions relative to the Segment when SeekHead is not its first child', async () => {
       const { tokenizer } = await streamSample(true, true);

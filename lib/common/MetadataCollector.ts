@@ -1,20 +1,31 @@
-import initDebug from 'debug';
-import { normalizeLyricsTag, parseLyrics } from '../lrc/LyricsParser.js';
+import { createDebug } from 'obug';
+import { isLrc, normalizeLyricsTag, parseLrc, parseLyrics } from '../lrc/LyricsParser.js';
+import { UnexpectedFileContentError } from '../ParseError.js';
 import {
   type AnyTagValue,
   type IAudioMetadata,
   type IComment,
   type ICommonMetadata,
   type IFormat,
+  type ILyricsTag,
   type INativeTags,
   type IOptions,
   type IPicture,
   type IQualityInformation,
+  type IRating,
   type ITrackInfo,
   type ITypedNativeTags,
   TrackTypeValueToKeyMap
 } from '../type.js';
-import { getMaxMetadataEntries } from './Allocation.js';
+import { parseOriginationDate } from '../wav/OriginationDate.js';
+import {
+  countMetadataEntries,
+  getMaxMemoryAllocation,
+  getMaxMetadataEntries,
+  getMaxTotalEntries,
+  getMaxWarnings
+} from './Allocation.js';
+import { getArtist, getArtists } from './Artists.js';
 import { CombinedTagMapper } from './CombinedTagMapper.js';
 import { CommonTagMapper } from './GenericTagMapper.js';
 import { type IGenericTag, isSingleton, isUnique, type TagType } from './GenericTagTypes.js';
@@ -23,25 +34,29 @@ import { normalizeBitrate } from './TrackInfo.js';
 import { toNativeTyped, toRatio } from './Util.js';
 import { VorbisMovement } from './VorbisMovement.js';
 
-const debug = initDebug('music-metadata:collector');
+const debug = createDebug('music-metadata:collector');
 
 type SingularArtistId = 'artist' | 'albumArtist';
 type PluralArtistId = 'artists' | 'albumArtists';
 
-const TagPriority: TagType[] = [
-  'matroska',
-  'APEv2',
-  'vorbis',
-  'ID3v2.4',
-  'ID3v2.3',
-  'ID3v2.2',
-  'exif',
-  'asf',
-  'iTunes',
-  'AIFF',
-  'CAF',
-  'ID3v1'
-];
+/**
+ * Maps a tag type to a priority. Lower numbers take precedence across all inputs.
+ */
+const TagPriority: Record<TagType | 'artificial', number> = {
+  matroska: 1,
+  APEv2: 2,
+  vorbis: 3,
+  'ID3v2.4': 4,
+  'ID3v2.3': 5,
+  'ID3v2.2': 6,
+  exif: 7,
+  asf: 8,
+  iTunes: 9,
+  AIFF: 10,
+  CAF: 11,
+  ID3v1: 12, // Consider as the worst because of the field length limit
+  artificial: 500 // Filled using alternative tags
+};
 
 /**
  * Combines all generic-tag-mappers for each tag type
@@ -78,6 +93,9 @@ export interface INativeMetadataCollector extends IWarningCollector {
 
   addTag(tagType: TagType, tagId: string, value: AnyTagValue): Promise<void>;
 
+  /** Add a native tag which is not mapped to a common tag. */
+  addNativeTag(tagType: TagType, tagId: string, value: AnyTagValue): void;
+
   /** Map a derived common value without adding a synthetic native tag. */
   postMap(tagType: TagType, tag: IGenericTag): Promise<void>;
 
@@ -109,12 +127,12 @@ export class MetadataCollector implements INativeMetadataCollector {
     {
       getArtist: {
         value(this: ICommonMetadata): string | undefined {
-          return this.artist ?? (this.artists?.length ? joinArtists(this.artists) : undefined);
+          return getArtist(this);
         }
       },
       getArtists: {
         value(this: ICommonMetadata): string[] | undefined {
-          return this.artists ?? (this.artist !== undefined ? [this.artist] : undefined);
+          return getArtists(this);
         }
       }
     }
@@ -132,24 +150,26 @@ export class MetadataCollector implements INativeMetadataCollector {
   } = {};
 
   /**
-   * Maps a tag type to a priority
+   * The selected year tag (e.g. TYER or ID3v1), which applies when the selected date holds no year
    */
-  private readonly originPriority: {
-    [tagType: string]: number;
-  } = {};
+  private yearTag?: { priority: number; value: number };
 
   private tagMapper = new CombinedTagMapper();
 
   private opts?: IOptions;
 
+  /** Entries retained by all tags together */
+  private entryCount = 0;
+
+  /** The limits are read once, not for each tag or warning */
+  private readonly maxTotalEntries: number;
+
+  private readonly maxWarnings: number;
+
   public constructor(opts?: IOptions) {
     this.opts = opts;
-    let priority = 1;
-    for (const tagType of TagPriority) {
-      this.originPriority[tagType] = priority++;
-    }
-    this.originPriority.artificial = 500; // Filled using alternative tags
-    this.originPriority.id3v1 = 600; // Consider as the worst because of the field length limit
+    this.maxTotalEntries = getMaxTotalEntries(opts ?? {});
+    this.maxWarnings = getMaxWarnings(opts ?? {});
   }
 
   /**
@@ -166,6 +186,10 @@ export class MetadataCollector implements INativeMetadataCollector {
     if (normalizeBitrate(streamInfo.bitrate) === undefined) {
       delete streamInfo.bitrate;
     }
+    const limit = this.maxTotalEntries;
+    if (this.format.trackInfo.length >= limit) {
+      throw new UnexpectedFileContentError('metadata', `Track count exceeds limit ${limit}`);
+    }
     this.format.trackInfo.push(streamInfo);
   }
 
@@ -174,9 +198,15 @@ export class MetadataCollector implements INativeMetadataCollector {
     if ((value === null || typeof value !== 'object') && Object.is(this.format[key], value)) {
       return;
     }
-    debug(`format: ${key} = ${value}`);
+    debug('format: %s = %s', key, value);
     // Allow internal writes while preserving each property's value type.
     (this.format as { -readonly [P in keyof IFormat]: IFormat[P] })[key] = value;
+
+    if (key === 'chapters') {
+      // Keep the legacy format field while exposing writable, container-neutral metadata.
+      this.common.chapters = this.format.chapters;
+      this.opts?.observer?.({ metadata: this, tag: { type: 'common', id: 'chapters', value } });
+    }
 
     if (this.opts?.observer) {
       this.opts.observer({ metadata: this, tag: { type: 'format', id: key, value } });
@@ -195,21 +225,51 @@ export class MetadataCollector implements INativeMetadataCollector {
   }
 
   public async addTag(tagType: TagType, tagId: string, value: AnyTagValue): Promise<void> {
+    this.addNativeTag(tagType, tagId, value);
+    this.toCommon(tagType, tagId, value);
+  }
+
+  public addNativeTag(tagType: TagType, tagId: string, value: AnyTagValue): void {
     debug('tag %s.%s = %o', tagType, tagId, value);
+    this.reserveEntries(countMetadataEntries(value));
     if (!this.native[tagType]) {
       this.registerTagType(tagType);
       this.native[tagType] = [];
     }
     this.native[tagType].push({ id: tagId, value });
+  }
 
-    await this.toCommon(tagType, tagId, value);
+  /** Count the lines of parsed lyrics, of which the text is already counted as one entry */
+  private reserveLyricLines({ syncText }: ILyricsTag): void {
+    this.reserveEntries(Math.max(0, syncText.length - 1));
+  }
+
+  private reserveEntries(count: number): void {
+    const limit = this.maxTotalEntries;
+    this.entryCount += count;
+    if (this.entryCount > limit) {
+      throw new UnexpectedFileContentError('metadata', `Total metadata entry count exceeds limit ${limit}`);
+    }
   }
 
   public addWarning(warning: string) {
-    this.quality.warnings.push({ message: warning });
+    const { warnings } = this.quality;
+    if (warnings.length < this.maxWarnings) {
+      warnings.push({ message: warning });
+    } else if (warnings.length === this.maxWarnings) {
+      warnings.push({ message: `Warning limit of ${this.maxWarnings} exceeded, further warnings are omitted` });
+    }
   }
 
   public async postMap(tagType: TagType | 'artificial', tag: IGenericTag): Promise<void> {
+    this.mapCommon(tagType, tag);
+  }
+
+  /**
+   * Map a common tag. Synchronous: every native tag passes through here, and an asynchronous
+   * step per tag would cost more than the mapping itself.
+   */
+  private mapCommon(tagType: TagType | 'artificial', tag: IGenericTag): void {
     // Common tag (alias) found
 
     // check if we need to do something special with common tag
@@ -217,24 +277,29 @@ export class MetadataCollector implements INativeMetadataCollector {
     // it is emitted to the user. e.g. genre (20) -> Electronic
     switch (tag.id) {
       case 'artist':
-        return this.handleSingularArtistTag(tagType, tag, 'artist', 'artists');
+        this.handleSingularArtistTag(tagType, tag, 'artist', 'artists');
+        return;
 
       case 'albumArtist':
-        return this.handleSingularArtistTag(tagType, tag, 'albumArtist', 'albumArtists');
+        this.handleSingularArtistTag(tagType, tag, 'albumArtist', 'albumArtists');
+        return;
 
       case 'artists':
-        return this.handlePluralArtistTag(tagType, tag, 'artist', 'artists');
+        this.handlePluralArtistTag(tagType, tag, 'artist', 'artists');
+        return;
 
       case 'albumArtists':
-        return this.handlePluralArtistTag(tagType, tag, 'albumArtist', 'albumArtists');
+        this.handlePluralArtistTag(tagType, tag, 'albumArtist', 'albumArtists');
+        return;
 
-      case 'picture':
-        return this.postFixPicture(tag.value as IPicture).then(picture => {
-          if (picture !== null) {
-            tag.value = picture;
-            this.setGenericTag(tagType, tag);
-          }
-        });
+      case 'picture': {
+        const picture = this.postFixPicture(tag.value as IPicture);
+        if (picture !== null) {
+          tag.value = picture;
+          this.setGenericTag(tagType, tag);
+        }
+        return;
+      }
 
       case 'trackTotal':
       case 'discTotal':
@@ -257,27 +322,41 @@ export class MetadataCollector implements INativeMetadataCollector {
           tag.id === 'trackNumber' ? 'trackTotal' : tag.id === 'discNumber' ? 'discTotal' : 'movementTotal';
         if (
           pair.of !== null &&
-          (this.common[totalId] === undefined || this.originPriority[tagType] < this.commonOrigin[totalId])
+          (this.common[totalId] === undefined || TagPriority[tagType] < this.commonOrigin[totalId])
         ) {
           this.setGenericTag(tagType, { id: totalId, value: pair.of });
         }
         return;
       }
 
+      case 'year': {
+        const priority = TagPriority[tagType];
+        if (!this.yearTag || priority <= this.yearTag.priority) {
+          this.yearTag = { priority, value: Number.parseInt(tag.value as string, 10) };
+        }
+        this.updateYear();
+        return;
+      }
+
       case 'bpm':
-      case 'year':
       case 'originalYear':
         tag.value = Number.parseInt(tag.value as string, 10);
         break;
 
-      case 'date': {
-        // ToDo: be more strict on 'YYYY...'
-        const year = Number.parseInt((tag.value as string).substr(0, 4), 10);
-        if (!Number.isNaN(year)) {
-          this.common.year = year;
+      case 'date':
+        this.setGenericTag(tagType, tag);
+        this.updateYear();
+        return;
+
+      case 'recordingDate':
+        if (tagType === 'exif') {
+          const date = parseOriginationDate(String(tag.value));
+          if (date === undefined) {
+            return;
+          }
+          tag.value = date;
         }
         break;
-      }
 
       case 'tvSeason':
       case 'tvEpisode':
@@ -344,11 +423,25 @@ export class MetadataCollector implements INativeMetadataCollector {
         break;
 
       case 'replayGainUndo': {
-        const minMix = (tag.value as string).split(',', 2).map(v => Number.parseInt(v, 10));
+        // MP3Gain writes "+004,+004,N", with W in place of N when the gain wrapped; aacgain writes "4,4"
+        const [left, right, wrap] = (tag.value as string).split(',', 3);
         tag.value = {
-          leftChannel: minMix[0],
-          rightChannel: minMix[1]
+          leftChannel: Number.parseInt(left, 10),
+          rightChannel: Number.parseInt(right, 10),
+          ...(wrap?.trim().toUpperCase() === 'W' ? { wrap: true } : {})
         };
+        break;
+      }
+
+      case 'rating': {
+        // A rating which is not a number, or out of range, is kept as a native tag only; an unrated entry stays
+        if (typeof tag.value !== 'object' || tag.value === null) {
+          return;
+        }
+        const { rating } = tag.value as IRating;
+        if (rating !== undefined && !(Number.isFinite(rating) && rating >= 0 && rating <= 1)) {
+          return;
+        }
         break;
       }
 
@@ -376,15 +469,32 @@ export class MetadataCollector implements INativeMetadataCollector {
           this.setGenericTag(tagType, { id: 'itunesCddb1', value: (tag.value as IComment).text ?? '' });
         }
         if ((tag.value as IComment).descriptor === 'iTunPGAP') {
+          // The iTunes gapless flag is read as gapless only: written back, a comment would duplicate it
           this.setGenericTag(tagType, { id: 'gapless', value: (tag.value as IComment).text === '1' });
+          return;
         }
         break;
 
       case 'lyrics':
         if (typeof tag.value === 'string') {
-          tag.value = parseLyrics(tag.value, getMaxMetadataEntries(this.opts ?? {}));
+          tag.value = parseLyrics(
+            tag.value,
+            getMaxMetadataEntries(this.opts ?? {}),
+            getMaxMemoryAllocation(this.opts ?? {})
+          );
+          this.reserveLyricLines(tag.value as ILyricsTag);
         } else if (tag.value && typeof tag.value === 'object' && !Array.isArray(tag.value)) {
-          tag.value = normalizeLyricsTag(tag.value as IComment);
+          const lyrics = tag.value as IComment & Partial<ILyricsTag>;
+          if (lyrics.syncText === undefined && typeof lyrics.text === 'string' && isLrc(lyrics.text)) {
+            // LRC text embedded in an un-synchronized lyrics frame (ID3 USLT/ULT)
+            tag.value = {
+              ...lyrics,
+              ...parseLrc(lyrics.text, getMaxMetadataEntries(this.opts ?? {}), getMaxMemoryAllocation(this.opts ?? {}))
+            };
+            this.reserveLyricLines(tag.value as ILyricsTag);
+          } else {
+            tag.value = normalizeLyricsTag(lyrics);
+          }
         }
         break;
 
@@ -421,20 +531,21 @@ export class MetadataCollector implements INativeMetadataCollector {
     tag: IGenericTag,
     singularId: SingularArtistId,
     pluralId: PluralArtistId
-  ): Promise<void> | void {
+  ): void {
     const previousPriority = this.commonOrigin[singularId];
-    const priority = this.originPriority[tagType];
+    const priority = TagPriority[tagType];
     if (previousPriority === priority) {
       // Repeated values from one source are individual names, starting with the first value.
       const first = this.common[singularId];
       if (!this.common[pluralId] && typeof first === 'string') {
         this.setGenericTag('artificial', { id: pluralId, value: first });
       }
-      return this.postMap('artificial', { id: pluralId, value: tag.value });
+      this.mapCommon('artificial', { id: pluralId, value: tag.value });
+      return;
     }
 
     // A higher-priority credit starts a new group. Native lists have their own source priority.
-    if (priority < previousPriority && this.commonOrigin[pluralId] === this.originPriority.artificial) {
+    if (priority < previousPriority && this.commonOrigin[pluralId] === TagPriority.artificial) {
       delete this.common[pluralId];
       delete this.commonOrigin[pluralId];
     }
@@ -452,7 +563,7 @@ export class MetadataCollector implements INativeMetadataCollector {
     singularId: SingularArtistId,
     pluralId: PluralArtistId
   ): void {
-    if (!this.common[singularId] || this.commonOrigin[singularId] === this.originPriority.artificial) {
+    if (!this.common[singularId] || this.commonOrigin[singularId] === TagPriority.artificial) {
       if (!this.common[pluralId] || this.common[pluralId].indexOf(tag.value as string) === -1) {
         // Fill singular using plural source
         const values = (this.common[pluralId] || []).concat([tag.value as string]);
@@ -468,7 +579,7 @@ export class MetadataCollector implements INativeMetadataCollector {
    * Fix some common issues with picture object
    * @param picture Picture
    */
-  private async postFixPicture(picture: IPicture): Promise<IPicture | null> {
+  private postFixPicture(picture: IPicture): IPicture | null {
     if (picture.data && picture.data.length > 0) {
       if (!picture.format) {
         const mimeType = detectImageType(picture.data);
@@ -492,7 +603,7 @@ export class MetadataCollector implements INativeMetadataCollector {
   /**
    * Convert native tag to common tags
    */
-  private async toCommon(tagType: TagType, tagId: string, value: AnyTagValue): Promise<void> {
+  private toCommon(tagType: TagType, tagId: string, value: AnyTagValue): void {
     // Expand involved-person roles for mapping without adding synthetic native tags.
     if (
       ((tagType === 'ID3v2.2' && tagId === 'IPL') ||
@@ -507,11 +618,11 @@ export class MetadataCollector implements INativeMetadataCollector {
             if (typeof person === 'string' && person.length > 0) {
               const credit = this.tagMapper.mapTag(tagType, { id: `${tagId}:${role}`, value: person }, this);
               if (credit) {
-                await this.postMap(tagType, credit);
+                this.mapCommon(tagType, credit);
               } else if (tagId !== 'TIPL') {
                 // In ID3v2.3, IPLS combines production roles and instrument
                 // credits. In ID3v2.4, TMCL contains only musician credits.
-                await this.postMap(tagType, {
+                this.mapCommon(tagType, {
                   id: 'performer:instrument',
                   value: role && role.toLowerCase() !== 'performer' ? `${person} (${role})` : person
                 });
@@ -526,15 +637,15 @@ export class MetadataCollector implements INativeMetadataCollector {
     if (tagType === 'vorbis' && this.vorbisMovement.add(tagId, String(value))) {
       const movement = this.vorbisMovement.value;
       if (movement.name !== undefined) {
-        await this.postMap(tagType, { id: 'movement', value: movement.name });
+        this.mapCommon(tagType, { id: 'movement', value: movement.name });
       }
       // Selection already resolves embedded versus dedicated totals.
       if (movement.index.of === null) {
         delete this.common.movementTotal;
       } else {
-        await this.postMap(tagType, { id: 'movementTotal', value: String(movement.index.of) });
+        this.mapCommon(tagType, { id: 'movementTotal', value: String(movement.index.of) });
       }
-      await this.postMap(tagType, { id: 'movementNumber', value: String(movement.index.no ?? '') });
+      this.mapCommon(tagType, { id: 'movementNumber', value: String(movement.index.no ?? '') });
       return;
     }
 
@@ -545,10 +656,10 @@ export class MetadataCollector implements INativeMetadataCollector {
     if (genericTag) {
       if (Array.isArray(genericTag.value)) {
         for (const value of genericTag.value) {
-          await this.postMap(tagType, { id: genericTag.id, value });
+          this.mapCommon(tagType, { id: genericTag.id, value });
         }
       } else {
-        await this.postMap(tagType, genericTag);
+        this.mapCommon(tagType, genericTag);
       }
     }
   }
@@ -557,33 +668,52 @@ export class MetadataCollector implements INativeMetadataCollector {
    * Set generic tag
    */
   private setGenericTag(tagType: TagType | 'artificial', tag: IGenericTag) {
-    debug(`common.${tag.id} = ${tag.value}`);
+    debug('common.%s = %s', tag.id, tag.value);
     const prio0 = this.commonOrigin[tag.id] || 1000;
-    const prio1 = this.originPriority[tagType];
+    const prio1 = TagPriority[tagType];
 
     if (isSingleton(tag.id)) {
       if (prio1 <= prio0) {
         (this.common[tag.id] as unknown) = tag.value;
         this.commonOrigin[tag.id] = prio1;
       } else {
-        return debug(`Ignore native tag (singleton): ${tagType}.${tag.id} = ${tag.value}`);
+        return debug('Ignore native tag (singleton): %s.%s = %s', tagType, tag.id, tag.value);
       }
     } else {
       if (prio1 === prio0) {
         if (!isUnique(tag.id) || (this.common[tag.id] as unknown[]).indexOf(tag.value) === -1) {
           (this.common[tag.id] as unknown[]).push(tag.value);
         } else {
-          return debug(`Ignore duplicate value: ${tagType}.${tag.id} = ${tag.value}`);
+          return debug('Ignore duplicate value: %s.%s = %s', tagType, tag.id, tag.value);
         }
         // no effect? this.commonOrigin[tag.id] = prio1;
       } else if (prio1 < prio0) {
         (this.common[tag.id] as unknown[]) = [tag.value];
         this.commonOrigin[tag.id] = prio1;
       } else {
-        return debug(`Ignore native tag (list): ${tagType}.${tag.id} = ${tag.value}`);
+        return debug('Ignore native tag (list): %s.%s = %s', tagType, tag.id, tag.value);
       }
     }
     this.notifyCommonTag(tag);
+  }
+
+  /**
+   * common.year is derived from the selected tags, in whichever order they arrive:
+   * the year of common.date, or else the selected year tag.
+   */
+  private updateYear(): void {
+    // ToDo: be more strict on 'YYYY...'
+    const dateYear = Number.parseInt(this.common.date?.substring(0, 4) ?? '', 10);
+    const year = Number.isNaN(dateYear) ? this.yearTag?.value : dateYear;
+    if (Object.is(year, this.common.year)) {
+      return;
+    }
+    if (year === undefined) {
+      delete this.common.year;
+    } else {
+      this.common.year = year;
+      this.notifyCommonTag({ id: 'year', value: year });
+    }
   }
 
   private notifyCommonTag(tag: IGenericTag): void {

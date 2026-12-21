@@ -1,4 +1,4 @@
-import type { IChapter, IComment, ICommonTagsResult, ILyricsText, IPicture } from '../../type.js';
+import type { IChapter, IComment, ICommonTagsResult, ICustomTag, ILyricsText, IPicture, IUrlTag } from '../../type.js';
 
 /**
  * A tag value that may be set, replaced, or removed.
@@ -63,8 +63,12 @@ export type SynchronizedLyricsText = ILyricsText;
  *
  * - MP3/ADTS AAC/WAV preserve `language`, `descriptor`, `contentType`, `timeStampFormat`
  *   and `syncText` by writing `USLT` and/or `SYLT` frames.
+ *   An entry as it is read from LRC text, with a `text` which holds the lines of `syncText`,
+ *   is written as LRC text in one `USLT` frame.
  * - FLAC stores `text` in `LYRICS`, or an LRC string when `syncText` is present.
  *   Language, descriptor, content type and timestamp format are not stored.
+ * - LRC text is written with a time of the form `[mm:ss.xxx]` for each line; lines of `text` without a time are kept,
+ *   LRC ID tags such as `[ar:Artist]` are not.
  * - WMA/ASF stores plain text in `WM/Lyrics`; synchronized lines are joined with newlines.
  *   Timing, language, descriptor and other ID3 attributes are not stored.
  * - APEv2 stores plain text in `Lyrics`; synchronized lines are joined with newlines.
@@ -82,8 +86,9 @@ export interface LyricsEntry {
   /** ID3 `SYLT` content type from 0 to 8. Defaults to lyrics (`1`) for ID3 output. */
   contentType?: number;
   /**
-   * ID3 `SYLT` timestamp format. Defaults to milliseconds (`2`) for ID3 output. FLAC LRC output requires milliseconds (`2`);
-   * MP4 ignores it.
+   * ID3 `SYLT` timestamp format. Defaults to milliseconds (`2`) for ID3 output.
+   * A value of `1` or `2` preserves an empty ID3 synchronized entry even when `syncText` is empty or omitted.
+   * FLAC LRC output requires milliseconds (`2`); MP4 ignores it.
    */
   timeStampFormat?: number;
   /**
@@ -104,10 +109,11 @@ export interface LyricsEntry {
  * On MP3/ADTS AAC/WAV, text-only input removes existing `SYLT` frames and synchronized
  * input removes existing `USLT` frames. Use an entry containing both `text` and
  * `syncText` to keep both representations.
+ * ID3 writing preserves the order of reader-produced lyrics entries, including empty synchronized entries.
+ * A combined entry is written as `USLT` followed by `SYLT` and reads back as two common entries.
  *
- * Reading FLAC LRC text through `music-metadata` and writing it back normalizes
- * timestamps (for example `[00:01.25]` becomes `[00:01.250]`). Use the native
- * `LYRICS` field when byte-identical LRC text is required.
+ * Writing parsed LRC lyrics back normalizes the timestamps (for example `[00:01.25]` becomes `[00:01.250]`).
+ * `MediaFile.save()` keeps the stored LRC text of lyrics which were not changed.
  */
 export type LyricsPatch = string | LyricsEntry | readonly (string | LyricsEntry)[] | null;
 
@@ -140,6 +146,7 @@ interface CustomTagPatch {
   originalDate?: TextPatch;
   originalYear?: number | null;
   releaseDate?: TextPatch;
+  recordingDate?: TextPatch;
   genres?: TextPatch;
   comments?: Comment | readonly Comment[] | string | null;
   composers?: TextPatch;
@@ -164,15 +171,33 @@ interface CustomTagPatch {
   grouping?: TextPatch;
   subtitles?: TextPatch;
   /**
-   * MP4 Nero chapters: undefined preserves, null/[] removes, an array replaces.
-   * Uses each chapter's timeScale (default 1). Supports at most 255 chapters
-   * and 255 UTF-8 bytes per title, with increasing starts before movie duration.
-   * Explicit ends must match the next start or movie duration; URLs/images are
-   * unsupported. Replacing/removing chapters retires dedicated QuickTime chapter
-   * tracks, but leaves their media bytes intact. No QuickTime tracks are written.
+   * Common chapter metadata to write as an MP4 Nero chapter list or QuickTime chapter track,
+   * as ID3v2 chapter frames, or as Vorbis chapter comments (FLAC and Ogg).
+   * The same values are accepted from ICommonTagsResult.chapters.
+   * Undefined preserves existing chapters, null/[] removes them, an array replaces.
+   * ID3v2: at most 255 chapters, with their id, title, start, end, URL and image.
+   * Vorbis: at most 1000 chapters in order of their start, with their title, start and URL.
+   * An explicit end must match the next start; images and URL descriptions are unsupported.
+   * MP4: uses each chapter's timeScale (default 1). Nero supports at most 255 chapters and 255 UTF-8 bytes per title,
+   * QuickTime 65535 bytes per title. Starts must increase and come before the movie duration.
+   * Explicit ends must match the next start (Nero also requires the final end
+   * to match movie duration); URLs/images are unsupported.
+   * Replacing/removing chapters retires dedicated QuickTime chapter
+   * tracks, but leaves their media bytes intact. Select QuickTime output with
+   * WriteOptions.mp4ChapterFormat; Nero is the default.
    */
   chapters?: readonly IChapter[] | null;
   website?: TextPatch;
+  /**
+   * Text tags defined by a user or an application, written to ID3v2 as user defined text frames (TXXX).
+   * Undefined preserves the existing ones, null/[] removes them, an array replaces them.
+   */
+  customTags?: readonly ICustomTag[] | null;
+  /**
+   * Links to web pages, written to ID3v2 as URL link frames.
+   * Undefined preserves the existing ones, null/[] removes them, an array replaces them.
+   */
+  urls?: readonly IUrlTag[] | null;
   lyrics?: LyricsPatch;
   picture?: readonly Picture[] | null;
   movementIndex?: NumberPairPatch | null;
@@ -243,13 +268,54 @@ export type PaddingOption = number;
 
 export interface WriteOptions {
   /**
+   * On-disk representation for writing common.chapters to MP4 audio files. Defaults
+   * to 'nero'. 'quicktime' writes a disabled text track referenced by enabled
+   * audio/video tracks, for players requiring QuickTime chapter tracks.
+   * QuickTime timestamps are rounded to the movie timescale. Intermediate ends
+   * must match the next start; the final end may precede the movie end.
+   * Does not affect lyrics or other common fields. A chapter value must be supplied
+   * to updateFile/updateBuffer; MediaFile.save can use its loaded common.chapters.
+   * MP4 only.
+   */
+  mp4ChapterFormat?: 'nero' | 'quicktime';
+  /**
    * Discard the existing leading ID3v2.2/2.3/2.4 tag and trailing ID3v1 tag
-   * before writing the patch as ID3v2.4. In WAV and AIFF, replaces the ID3 chunk contents.
-   * Unspecified ID3 fields are lost. Without it, an ID3v2.3 tag is updated in place as ID3v2.3.
+   * before writing the patch as ID3v2.4, or as ID3v2.3 with `id3Version: 3`. In WAV and AIFF, replaces the ID3 chunk contents.
+   * Unspecified common fields are lost.
    * Other trailing metadata (such as APE) is preserved. MP3, ADTS AAC, WAV and AIFF ID3 chunks only.
+   *
+   * A frame which is read into no common field is carried over to the new tag, converted to its version:
+   * application data (`GEOB`, `PRIV`), the CD table of contents (`MCDI`), `TLEN`.
+   * A key in `native` replaces such a frame or, with `null`, removes it.
+   * Not carried over are:
+   * - chapter frames (`CHAP`, `CTOC`), which are written from `chapters`;
+   * - user-defined text frames (`TXXX`);
+   * - the audio seek point index (`ASPI`), which holds a position in the file;
+   * - compressed, encrypted and grouped frames;
+   * - the frames ID3v2.4 has no place for: `EQUA`, `RVAD`, `TSIZ`, `TRDA`;
+   * - ID3v2.2 frames with a different layout in ID3v2.4, and frames which cannot be decoded;
+   * - with `id3Version: 3`, the frames which ID3v2.4 added, such as `RVA2`,
+   *   and `USER`, `OWNE` and `COMR` with text in UTF-8 or UTF-16BE.
    */
   replaceId3?: boolean;
-  /** Remove a nonstandard leading ID3 tag when rewriting FLAC metadata. */
+  /**
+   * Text encoding of the ID3v2.4 frames which are written: `utf-8` (default) or `utf-16`.
+   * UTF-16 is more compact for scripts such as Chinese, and is read by players which do not read UTF-8.
+   */
+  id3TextEncoding?: 'utf-8' | 'utf-16';
+  /**
+   * ID3v2 version of a tag which is created, or replaced with `replaceId3`. Defaults to 4.
+   * ID3v2.3 stores text in UTF-16 and a date as year, day and month.
+   * To edit an existing ID3v2.3 tag without `replaceId3`, set this to 3.
+   */
+  id3Version?: 3 | 4;
+  /**
+   * Separator of multiple values in an ID3v2.3 text frame, such as two artists in `TPE1`.
+   * Without it, ID3v2.3 holds one value in such a frame, and several are rejected.
+   * Read the file with the same `id3v23Separator`.
+   */
+  id3v23Separator?: string;
+  /** Remove a nonstandard leading ID3 tag when rewriting FLAC metadata. Ignored for other formats. */
   stripFlacId3?: boolean;
   /**
    * Ogg Vorbis/Opus: accept a stream whose last page lacks the end-of-stream flag, as some
@@ -259,17 +325,18 @@ export interface WriteOptions {
    */
   acceptMissingEos?: boolean;
   /**
-   * Target amount of padding to keep or add, in bytes. Defaults to 8192.
-   * ASF adds a Padding Object; an omitted option retains at least 8192 bytes on an edit.
-   * MP4, Ogg Vorbis/Opus and APEv2 do not add padding and reject this option.
+   * Target amount of padding to keep or add, in bytes. Defaults to 0.
+   * ASF adds a Padding Object when padding is greater than 0.
+   * MP4, Ogg and APEv2 do not add padding and reject this option.
    */
   padding?: PaddingOption;
   /**
    * Write through a temporary file and rename it into place. Defaults to
    * `true`. Only applies to `updateFile`. When false, stage output in memory
-   * and overwrite the existing file in place; MP4, WMA/ASF and Ogg Vorbis/Opus instead
+   * and overwrite the existing file in place; MP4, WMA/ASF and Ogg instead
    * stage on disk, requiring directory write access and space for a second
    * copy. Neither overwrite is crash-atomic.
+   * A file with more than one hard link is always overwritten, to keep its links.
    */
   atomic?: boolean;
   /**

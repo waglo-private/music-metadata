@@ -256,6 +256,32 @@ describe('AIFF sound-data bitrate', () => {
     return chunk('FORM', Buffer.concat([Buffer.from('AIFF'), ...chunks, chunk('NAME', Buffer.from('Title'))]));
   }
 
+  it('reports the COMM timing to observers before the following title', async () => {
+    let duration: number | undefined;
+    await mm.parseBuffer(sample(), 'audio/aiff', {
+      observer: ({ tag, metadata }) => {
+        if (tag.type === 'common' && tag.id === 'title') {
+          duration = metadata.format.duration;
+        }
+      }
+    });
+    assert.strictEqual(duration, 0.001);
+  });
+
+  it('omits timing fields that overflow at extreme finite rates', async () => {
+    const data = sample();
+    const rateOffset = data.indexOf('COMM') + 16;
+    data.set(Buffer.from('3c018000000000000000', 'hex'), rateOffset); // 2^-1022 Hz
+    const slow = await mm.parseBuffer(data, 'audio/aiff');
+    assert.isUndefined(slow.format.duration);
+    assert.isUndefined(slow.format.bitrate);
+
+    data.set(Buffer.from('43fe8000000000000000', 'hex'), rateOffset); // 2^1023 Hz
+    const fast = await mm.parseBuffer(data, 'audio/aiff');
+    assert.strictEqual(fast.format.duration, 8 / 2 ** 1023);
+    assert.isUndefined(fast.format.bitrate);
+  });
+
   it('rejects text chunks that exceed the decoded-value allocation limit', async () => {
     const file = chunk('FORM', Buffer.concat([Buffer.from('AIFF'), chunk('NAME', Buffer.from([0, 0]))]));
     await expect(mm.parseBuffer(file, { mimeType: 'audio/aiff' }, { maxMetadataEntries: 1 })).rejects.toThrowError({
@@ -273,6 +299,30 @@ describe('AIFF sound-data bitrate', () => {
           ? mm.parseBlob(new Blob([Uint8Array.from(data)], { type: 'audio/aiff' }))
           : mm.parseStream(Readable.from([data], { objectMode: false }), 'audio/aiff');
     }
+
+    for (const [rate, encoded] of [
+      [44100.5, '400eac44800000000000'],
+      [96001, '400fbb80800000000000']
+    ] as const) {
+      it(`preserves the extended COMM sample rate of ${rate} Hz (${source})`, async () => {
+        const data = sample();
+        data.set(Buffer.from(encoded, 'hex'), data.indexOf('COMM') + 16);
+        const { format } = await parse(data);
+        assert.strictEqual(format.sampleRate, rate);
+        assert.strictEqual(format.duration, 8 / rate);
+        assert.strictEqual(format.bitrate, 128 / (8 / rate));
+      });
+    }
+
+    it(`keeps the frame count without deriving timing from a non-finite rate (${source})`, async () => {
+      const data = sample();
+      data.set(Buffer.from('7fff8000000000000000', 'hex'), data.indexOf('COMM') + 16);
+      const { format } = await parse(data);
+      assert.strictEqual(format.numberOfSamples, 8);
+      assert.isUndefined(format.sampleRate);
+      assert.isUndefined(format.duration);
+      assert.isUndefined(format.bitrate);
+    });
 
     for (const soundFirst of [false, true]) {
       for (const offset of [0, 5]) {
@@ -358,6 +408,21 @@ describe('AIFC duration regression', () => {
   beforeAll(async () => {
     data = await readFile(path.join(samplePath, 'aiff', 'openclaw-ima4-mono.aifc'));
   });
+
+  for (const [rate, encoded] of [
+    ['positive infinity', '7fff8000000000000000'],
+    ['2^1039 Hz', '440e8000000000000000']
+  ]) {
+    it(`expands confirmed IMA4 packets without reporting timing for ${rate}`, async () => {
+      const input = Buffer.from(data);
+      input.set(Buffer.from(encoded, 'hex'), input.indexOf('COMM') + 16);
+      const { format } = await mm.parseBuffer(input, 'audio/aiff');
+      assert.strictEqual(format.numberOfSamples, 28224);
+      assert.isUndefined(format.sampleRate);
+      assert.isUndefined(format.duration);
+      assert.isUndefined(format.bitrate);
+    });
+  }
 
   for (const field of ['channels', 'frames', 'sample rate', 'packet count']) {
     it(`does not expand an invalid or uncorroborated ${field}`, async () => {

@@ -1,31 +1,36 @@
-import { parse as parseContentType } from 'content-type';
-import initDebug from 'debug';
 import { type MediaType, parse as mimeTypeParse } from 'media-typer';
-import { EndOfStreamError, type ITokenizer, isRandomAccessTokenizer } from 'strtok3';
+import { createDebug } from 'obug';
+import { EndOfStreamError, type ITokenizer } from 'strtok3';
 import { aiffParserLoader } from './aiff/AiffLoader.js';
+import { amrParserLoader } from './amr/AmrLoader.js';
 import { apeParserLoader, apeTagLoader } from './apev2/Apev2Loader.js';
 import { asfParserLoader } from './asf/AsfLoader.js';
 import { cafParserLoader } from './caf/CafLoader.js';
-import { getMaxChapterCount, getMaxMemoryAllocation, getMaxMetadataEntries } from './common/Allocation.js';
+import {
+  getMaxChapterCount,
+  getMaxMemoryAllocation,
+  getMaxMetadataEntries,
+  getMaxWarnings
+} from './common/Allocation.js';
 import { detectMediaType, skipPostId3Zeros } from './common/MediaFileType.js';
 import { type INativeMetadataCollector, MetadataCollector } from './common/MetadataCollector.js';
 import { createAudioTrackInfo, finalizeContainerInfo } from './common/TrackInfo.js';
-import { scanAppendingHeaders } from './core.js';
 import { dsdiffParserLoader } from './dsdiff/DsdiffLoader.js';
 import { dsfParserLoader } from './dsf/DsfLoader.js';
 import { flacParserLoader } from './flac/FlacLoader.js';
 import { id3v2TagLoader } from './id3v2/ID3v2Loader.js';
+import type { ID3v2Parser } from './id3v2/ID3v2Parser.js';
 import { matroskaParserLoader } from './matroska/MatroskaLoader.js';
 import { mp4ParserLoader } from './mp4/Mp4Loader.js';
 import { mpegParserLoader } from './mpeg/MpegLoader.js';
 import { musepackParserLoader } from './musepack/MusepackLoader.js';
 import { oggParserLoader } from './ogg/OggLoader.js';
 import { CouldNotDetermineFileTypeError } from './ParseError.js';
-import { type IAudioMetadata, type IOptions, type ParserType, TrackType } from './type.js';
+import { type IAudioMetadata, type IOptions, type IPrivateOptions, type ParserType, TrackType } from './type.js';
 import { riffParserLoader } from './wav/WaveLoader.js';
 import { wavpackParserLoader } from './wavpack/WavPackLoader.js';
 
-const debug = initDebug('music-metadata:parser:factory');
+const debug = createDebug('music-metadata:parser:factory');
 
 export interface IParserLoader {
   /**
@@ -57,15 +62,40 @@ interface IContentType extends MediaType {
   parameters: { [id: string]: string };
 }
 
+/** A token of RFC 9110, section 5.6.2 */
+const token = "[!#$%&'*+.^_`|~0-9A-Za-z-]+";
+/** A parameter of RFC 9110, section 5.6.6: `; name=value`, the value a token or a quoted string; it can be empty */
+/** A quoted string of RFC 9110, section 5.6.4: text without control characters, `"` and `\` only escaped */
+const quotedString = '"(?:[\\t !#-\\[\\]-~\\x80-\\xff]|\\\\[\\t -~\\x80-\\xff])*"';
+const parameterRegex = new RegExp(`^[ \\t]*;[ \\t]*(?:(${token})=(${token}|${quotedString}))?`);
+
+/**
+ * Parse an HTTP Content-Type header value (RFC 9110, section 8.3)
+ * @param contentType e.g. `text/html; charset="utf-8"`
+ * @throws TypeError for an invalid value
+ */
 export function parseHttpContentType(contentType: string): IContentType {
-  const type = parseContentType(contentType);
-  const mime = mimeTypeParse(type.type);
+  const separator = contentType.indexOf(';');
+  const mime = mimeTypeParse((separator < 0 ? contentType : contentType.slice(0, separator)).trim());
+  const parameters: { [id: string]: string } = Object.create(null);
+  let rest = separator < 0 ? '' : contentType.slice(separator).trimEnd();
+  while (rest.length > 0) {
+    const match = parameterRegex.exec(rest);
+    if (!match) {
+      throw new TypeError('invalid parameter format');
+    }
+    const [, name, value] = match;
+    if (name !== undefined) {
+      parameters[name.toLowerCase()] = value.startsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, '$1') : value;
+    }
+    rest = rest.slice(match[0].length);
+  }
   return {
     type: mime.type,
     subtype: mime.subtype,
     suffix: mime.suffix,
-    parameters: type.parameters
-  } as IContentType;
+    parameters
+  };
 }
 
 export class ParserFactory {
@@ -88,7 +118,8 @@ export class ParserFactory {
       musepackParserLoader,
       dsfParserLoader,
       dsdiffParserLoader,
-      cafParserLoader
+      cafParserLoader,
+      amrParserLoader
     ].forEach(parser => {
       this.registerParser(parser);
     });
@@ -98,13 +129,42 @@ export class ParserFactory {
     this.parsers.push(parser);
   }
 
-  async parse(tokenizer: ITokenizer, opts: IOptions = {}): Promise<IAudioMetadata> {
+  async parse(tokenizer: ITokenizer, options: IOptions = {}): Promise<IAudioMetadata> {
+    const { signal } = options;
+    if (!signal) {
+      return this.parseMetadata(tokenizer, options);
+    }
+    signal.throwIfAborted();
+    const onAbort = () => {
+      // A failing abort must not hide the reason of the signal
+      tokenizer.abort().catch(() => undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await this.parseMetadata(tokenizer, options);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+      // Also when a parser took the aborted read as damaged content, and returned what it had read
+      signal.throwIfAborted();
+    }
+  }
+
+  private async parseMetadata(tokenizer: ITokenizer, options: IOptions): Promise<IAudioMetadata> {
+    // Trailer discovery belongs to this input, even when callers reuse their options.
+    const opts: IPrivateOptions = { ...options };
     const maxBufferSize = getMaxMemoryAllocation(opts);
     getMaxMetadataEntries(opts);
     getMaxChapterCount(opts);
+    getMaxWarnings(opts);
     const metadata = new MetadataCollector(opts);
     let parsedHeader = false;
     let parsedId3 = false;
+    // Reads successive ID3v2 tags, which are added together
+    let id3v2Parser: ID3v2Parser | undefined;
+    const addId3v2Tags = async () => {
+      await id3v2Parser?.addTags();
+      id3v2Parser = undefined;
+    };
     let detected = await detectMediaType(tokenizer, maxBufferSize);
     while (true) {
       if (!detected && parsedHeader) {
@@ -117,17 +177,20 @@ export class ParserFactory {
         throw new CouldNotDetermineFileTypeError('Failed to determine audio format');
       }
 
-      if (!loader.leadingHeader && loader.parserType !== 'ogg' && isRandomAccessTokenizer(tokenizer)) {
-        await scanAppendingHeaders(tokenizer, opts);
-      }
-      const Parser = await loader.load();
-      try {
-        await new Parser(metadata, tokenizer, opts).parse();
-      } catch (error) {
-        if (loader.parserType === 'id3v2' && error instanceof EndOfStreamError) {
-          break;
+      if (loader.parserType === 'id3v2') {
+        id3v2Parser ??= new (await id3v2TagLoader.load())(metadata, tokenizer, opts);
+        try {
+          await id3v2Parser.readTag();
+        } catch (error) {
+          if (error instanceof EndOfStreamError) {
+            break;
+          }
+          throw error;
         }
-        throw error;
+      } else {
+        await addId3v2Tags();
+        const Parser = await loader.load();
+        await new Parser(metadata, tokenizer, opts).parse();
       }
       if (!loader.leadingHeader) {
         break;
@@ -137,11 +200,15 @@ export class ParserFactory {
       if (loader.parserType === 'id3v2') {
         parsedId3 = true;
         if (detected && !detected.type) {
+          const position = tokenizer.position;
           await skipPostId3Zeros(tokenizer);
-          detected = await detectMediaType(tokenizer, maxBufferSize);
+          if (tokenizer.position !== position) {
+            detected = await detectMediaType(tokenizer, maxBufferSize);
+          }
         }
       }
     }
+    await addId3v2Tags();
     // Audio-only parsers describe their single stream through the format fields.
     // Container parsers supply their own tracks; never copy aggregate fields to them.
     if (metadata.format.trackInfo.length === 0 && metadata.format.hasAudio === true) {
@@ -183,9 +250,9 @@ export class ParserFactory {
       return;
     }
 
-    const extension = getExtension(filePath).toLocaleLowerCase() || filePath;
+    const extension = (getExtension(filePath) || `.${filePath}`).toLowerCase();
 
-    return this.parsers.find(parser => parser.extensions.indexOf(extension) !== -1);
+    return this.parsers.find(parser => parser.extensions.includes(extension));
   }
 
   findLoaderForContentType(httpContentType: string): IParserLoader | undefined {
@@ -200,11 +267,9 @@ export class ParserFactory {
       return;
     }
 
-    const subType = mime.subtype.indexOf('x-') === 0 ? mime.subtype.substring(2) : mime.subtype;
-
-    return this.parsers.find(parser =>
-      parser.mimeTypes.find(loader => loader.indexOf(`${mime.type}/${subType}`) !== -1)
-    );
+    const subType = mime.subtype.replace(/^x-/, '');
+    const mediaType = `${mime.type}/${subType}${mime.suffix ? `+${mime.suffix}` : ''}`;
+    return this.parsers.find(parser => parser.mimeTypes.includes(mediaType));
   }
 
   public getSupportedMimeTypes(): string[] {

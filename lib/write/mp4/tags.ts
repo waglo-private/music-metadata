@@ -1,110 +1,22 @@
 import * as Token from 'token-types';
 import { CommonTagMapper } from '../../common/GenericTagMapper.js';
+import { iTunesPrefix, textAtoms } from '../../mp4/MP4TextAtoms.js';
+import { normalizePictureMimeType } from '../../tokens/flac.js';
 import { decodeUtf8, encodeUtf8 } from '../core/bytes.js';
 import { InvalidFileError, InvalidPatchError, UnsupportedFeatureError } from '../core/errors.js';
 import { lyricsText, normalizeLyrics } from '../core/lyrics.js';
-import { normalizeNumberPair } from '../core/patch.js';
+import { normalizeNumberPair, validatePictures } from '../core/patch.js';
 import type { TagPatch } from '../core/types.js';
 import { structuredText } from '../mapping/common.js';
-import { type AtomBudget, atom, type Box, boxes, copyBox, header, maxAtoms, zeros } from './atoms.js';
+import { type AtomBudget, atom, type Box, boxes, copyBox, header, maxAtoms, u32, zeros } from './atoms.js';
 
-const u32 = (n: number) => {
-  const b = new Uint8Array(4);
-  Token.UINT32_BE.put(b, 0, n);
-  return b;
-};
-const textAtoms: Record<string, string> = {
-  categories: 'catg',
-  podcastId: 'egid',
-  podcastUrl: 'purl',
-  tvShow: 'tvsh',
-  tvShowSort: 'sosn',
-  tvEpisodeId: 'tven',
-  tvNetwork: 'tvnn',
-  keywords: 'keyw',
-  title: '©nam',
-  artist: '©ART',
-  albumArtist: 'aART',
-  album: '©alb',
-  date: '©day',
-  year: '©day',
-  genres: '©gen',
-  composers: '©wrt',
-  comments: '©cmt',
-  copyright: 'cprt',
-  description: 'desc',
-  longDescription: 'ldes',
-  work: '©wrk',
-  movement: '©mvn',
-  directors: '©dir',
-  encodedBy: '©too',
-  grouping: '©grp',
-  albumSort: 'soal',
-  titleSort: 'sonm',
-  artistSort: 'soar',
-  albumArtistSort: 'soaa',
-  composerSort: 'soco'
-};
-const freeform: Record<string, string> = {
-  mbComposerId: 'MusicBrainz Composer Id',
-  mbOriginalArtistId: 'MusicBrainz Original Artist Id',
-  mbOriginalReleaseId: 'MusicBrainz Original Album Id',
-  itunesCddb1: 'iTunes_CDDB_1',
-  replayGainAlbumRange: 'REPLAYGAIN_ALBUM_RANGE',
-  replayGainTrackRange: 'REPLAYGAIN_TRACK_RANGE',
-  replayGainReferenceLoudness: 'REPLAYGAIN_REFERENCE_LOUDNESS',
-  arrangers: 'ARRANGER',
-  'performer:instrument': 'PERFORMER',
-  artists: 'ARTISTS',
-  albumArtists: 'ALBUMARTISTS',
-  lyricists: 'LYRICIST',
-  conductors: 'CONDUCTOR',
-  remixers: 'REMIXER',
-  djMixers: 'DJMIXER',
-  engineers: 'ENGINEER',
-  producers: 'PRODUCER',
-  originalDate: 'ORIGINALDATE',
-  originalYear: 'ORIGINALYEAR',
-  releaseDate: 'RELEASEDATE',
-  releaseStatus: 'MusicBrainz Album Status',
-  releaseType: 'MusicBrainz Album Type',
-  releaseCountry: 'MusicBrainz Album Release Country',
-  mood: 'MOOD',
-  media: 'MEDIA',
-  subtitles: 'SUBTITLE',
-  discSubtitle: 'DISCSUBTITLE',
-  script: 'SCRIPT',
-  asin: 'ASIN',
-  mixers: 'MIXER',
-  labels: 'LABEL',
-  language: 'LANGUAGE',
-  key: 'initialkey',
-  isrcs: 'ISRC',
-  catalogNumber: 'CATALOGNUMBER',
-  barcode: 'BARCODE',
-  license: 'LICENSE',
-  performer: 'PERFORMER',
-  mbRecordingId: 'MusicBrainz Track Id',
-  mbReleaseTrackId: 'MusicBrainz Release Track Id',
-  mbReleaseId: 'MusicBrainz Album Id',
-  mbArtistId: 'MusicBrainz Artist Id',
-  mbAlbumArtistId: 'MusicBrainz Album Artist Id',
-  mbReleaseGroupId: 'MusicBrainz Release Group Id',
-  mbWorkId: 'MusicBrainz Work Id',
-  mbDiscId: 'MusicBrainz Disc Id',
-  mbTrmId: 'MusicBrainz TRM Id',
-  acoustId: 'Acoustid Id',
-  acoustIdFingerprint: 'Acoustid Fingerprint',
-  musicIpPuid: 'MusicIP PUID',
-  musicIpFingerprint: 'fingerprint',
-  replayGainTrackGain: 'replaygain_track_gain',
-  replayGainTrackPeak: 'replaygain_track_peak',
-  replayGainAlbumGain: 'replaygain_album_gain',
-  replayGainAlbumPeak: 'replaygain_album_peak',
-  replayGainTrackMinMax: 'replaygain_track_minmax',
-  replayGainAlbumMinMax: 'replaygain_album_minmax',
-  replayGainUndo: 'replaygain_undo'
-};
+const textKeys: Record<string, string> = {};
+for (const [key, field] of Object.entries(textAtoms)) {
+  textKeys[field] = key;
+}
+textKeys.year = textKeys.date;
+textKeys.performer = textKeys['performer:instrument'];
+
 const data = (type: number, value: Uint8Array) => atom('data', u32(type), zeros, value);
 function values(value: unknown): string[] {
   if (typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))) {
@@ -136,6 +48,30 @@ function item(key: string, value: unknown): Uint8Array {
     throw new InvalidPatchError('Invalid MP4 metadata key');
   }
   return atom(key, ...payload);
+}
+/**
+ * The rating as the `rate` item, as Mp3tag writes it: a percentage, as text.
+ * It holds one rating, without its source.
+ */
+function ratingItem(value: TagPatch['rating']): Uint8Array | null {
+  if (value !== null && !Array.isArray(value)) {
+    throw new InvalidPatchError('rating must be an array or null');
+  }
+  if (value?.some(entry => typeof entry !== 'object' || entry === null)) {
+    throw new InvalidPatchError('Each rating must be an object');
+  }
+  const ratings = (value ?? []).filter(entry => entry.rating !== undefined);
+  if (ratings.length > 1) {
+    throw new InvalidPatchError('MP4 holds one rating');
+  }
+  if (ratings.length === 0) {
+    return null;
+  }
+  const { rating } = ratings[0];
+  if (typeof rating !== 'number' || !Number.isFinite(rating) || rating < 0 || rating > 1) {
+    throw new InvalidPatchError('rating must be a number between 0 and 1');
+  }
+  return item('rate', String(Math.round(rating * 100)));
 }
 function itemKey(bytes: Uint8Array, box: Box, budget: AtomBudget): string {
   if (box.type !== '----') {
@@ -183,7 +119,7 @@ export function editItems(
   const replacements = new Map<string, Uint8Array | null>();
   const canonical = (key: string) => (key.startsWith('----:') ? key.toLowerCase() : key);
   const replace = (key: string, value: Uint8Array | null) => replacements.set(canonical(key), value);
-  const entries: Record<string, unknown> = { ...patch, ...structuredText(patch) };
+  const entries: Record<string, unknown> = { ...patch, ...structuredText(patch, 'plain') };
   const aliases = new Set([
     'trackTotal',
     'discTotal',
@@ -210,11 +146,12 @@ export function editItems(
       field === 'podcast' ||
       field === 'showMovement' ||
       field === 'compilation' ||
-      field === 'gapless'
+      field === 'gapless' ||
+      field === 'rating'
     ) {
       continue;
     }
-    const key = textAtoms[field] ?? (freeform[field] ? `----:com.apple.iTunes:${freeform[field]}` : undefined);
+    const key = textKeys[field];
     if (!key) {
       throw new UnsupportedFeatureError(`MP4 common field is not writable: ${field}`);
     }
@@ -223,6 +160,9 @@ export function editItems(
       continue;
     }
     replace(key, value === null || value === '' ? null : item(key, value));
+  }
+  if (patch.rating !== undefined) {
+    replace('rate', ratingItem(patch.rating));
   }
   if (patch.lyrics !== undefined) {
     const lyrics = normalizeLyrics(patch.lyrics);
@@ -250,9 +190,18 @@ export function editItems(
       const child = boxes(old.bytes, header(old.bytes, 0, old.bytes.length).header, old.bytes.length, budget).find(
         b => b.type === 'data'
       );
-      if (child && child.end - child.start >= 22) {
-        no = Token.UINT16_BE.get(old.bytes, child.start + child.header + 10);
-        of = Token.UINT16_BE.get(old.bytes, child.start + child.header + 12);
+      if (child) {
+        const body = old.bytes.subarray(child.start + child.header, child.end);
+        const value = body.subarray(8);
+        if (body.length >= 8 && [1, 18].includes(Token.UINT32_BE.get(body, 0))) {
+          const pair = CommonTagMapper.normalizeTrack(decodeUtf8(value));
+          no = pair.no ?? 0;
+          of = pair.of ?? 0;
+        } else {
+          // The value may end after the number, without a total
+          no = value.length >= 4 ? Token.UINT16_BE.get(value, 2) : 0;
+          of = value.length >= 6 ? Token.UINT16_BE.get(value, 4) : 0;
+        }
       }
     }
     no = value.no === undefined ? no : (value.no ?? 0);
@@ -266,7 +215,7 @@ export function editItems(
     replace(key, atom(key, data(0, pair)));
   }
   const movement = normalizeNumberPair(patch.movementIndex, 'movementIndex');
-  const movementAlias = '----:com.apple.iTunes:Movement';
+  const movementAlias = `${iTunesPrefix}Movement`;
   if (movement && (movement.no === undefined) !== (movement.of === undefined)) {
     const alias = existing.find(e => canonical(e.key) === canonical(movementAlias));
     if (alias) {
@@ -300,7 +249,7 @@ export function editItems(
     if (value === undefined) {
       continue;
     }
-    replace(`----:com.apple.iTunes:${alias}`, null);
+    replace(iTunesPrefix + alias, null);
     if (value === null) {
       replace(key, null);
       continue;
@@ -311,7 +260,7 @@ export function editItems(
     replace(key, atom(key, data(21, u32(value))));
   }
   if (patch.movement !== undefined) {
-    replace('----:com.apple.iTunes:Movement Name', null);
+    replace(`${iTunesPrefix}Movement Name`, null);
   }
   for (const [field, key] of [
     ['stik', 'stik'],
@@ -378,20 +327,17 @@ export function editItems(
     }
     replace(key, value === null ? null : atom(key, data(21, Uint8Array.of(value ? 1 : 0))));
   }
-  if (patch.picture !== undefined) {
+  const pictures = validatePictures(patch.picture);
+  if (pictures !== undefined) {
     replace(
       'covr',
-      patch.picture === null || patch.picture.length === 0
+      pictures === null || pictures.length === 0
         ? null
         : atom(
             'covr',
-            ...patch.picture.map(picture => {
-              const type =
-                picture.format.toLowerCase() === 'image/png'
-                  ? 14
-                  : /^image\/(jpeg|jpg)$/i.test(picture.format)
-                    ? 13
-                    : 0;
+            ...pictures.map(picture => {
+              const format = normalizePictureMimeType(picture.format).toLowerCase();
+              const type = format === 'image/png' ? 14 : format === 'image/jpeg' || format === 'image/jpg' ? 13 : 0;
               if (!type) {
                 throw new UnsupportedFeatureError('MP4 artwork must be JPEG or PNG');
               }
@@ -406,6 +352,10 @@ export function editItems(
   }
   if (patch.comments !== undefined) {
     replace('©com', null);
+    replace(`${iTunesPrefix}NOTES`, null);
+  }
+  if (patch.albumArtistSort !== undefined) {
+    replace(`${iTunesPrefix}ALBUMARTISTSORT`, null);
   }
   if (patch.copyright !== undefined) {
     replace('©cpy', null);
@@ -426,9 +376,25 @@ export function editItems(
     }
     replace(key, value === null ? null : value instanceof Uint8Array ? rawItem(key, value) : item(key, value));
   }
-  return atom(
-    'ilst',
-    ...existing.filter(e => !replacements.has(canonical(e.key))).map(e => e.bytes),
-    ...[...replacements.values()].filter((v): v is Uint8Array => v !== null)
-  );
+  // A replaced item takes the place of the first item it replaces, so a rewrite keeps the order; a new item is added last
+  const items: Uint8Array[] = [];
+  const placed = new Set<string>();
+  for (const e of existing) {
+    const key = canonical(e.key);
+    if (!replacements.has(key)) {
+      items.push(e.bytes);
+    } else if (!placed.has(key)) {
+      placed.add(key);
+      const value = replacements.get(key);
+      if (value) {
+        items.push(value);
+      }
+    }
+  }
+  for (const [key, value] of replacements) {
+    if (value && !placed.has(key)) {
+      items.push(value);
+    }
+  }
+  return atom('ilst', ...items);
 }

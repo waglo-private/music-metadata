@@ -12,6 +12,20 @@ import { SourceStream, samplePath } from './helpers/util.js';
 
 const t = assert;
 
+describe('MPEG CBR duration', () => {
+  it('estimates whole frames for an MP3 with mixed frame padding and no Xing header', async () => {
+    // A 10-second 440 Hz sine encoded by LAME as 32 kbps mono CBR without Xing or ID3 tags.
+    // FFprobe counts 384 frames of 1152 samples each, with frame sizes of 104 and 105 bytes.
+    const filePath = path.join(samplePath, 'mp3/cbr-mixed-padding.mp3');
+    const { format } = await mm.parseFile(filePath, { duration: false });
+    const numberOfSamples = 384 * 1152;
+
+    assert.strictEqual(format.codecProfile, 'CBR');
+    assert.strictEqual(format.numberOfSamples, numberOfSamples);
+    assert.strictEqual(format.duration, numberOfSamples / 44100);
+  });
+});
+
 describe('Parse MPEG', () => {
   for (const mode of [0, 0xc0]) {
     for (const crc of [0xfa, 0xfb]) {
@@ -161,7 +175,7 @@ describe('Parse MPEG', () => {
         t.strictEqual(format.sampleRate, 44100, 'format.sampleRate = 44.1 kHz');
         t.strictEqual(format.numberOfSamples, 9098496, 'format.numberOfSamples'); // FooBar says 3:26.329 seconds (9.099.119 samples)
         t.approximately(format.duration!, 206.3, 1 / 10, 'format.duration'); // FooBar says 3:26.329 seconds (9.099.119 samples)
-        t.strictEqual(format.bitrate, 320000, 'format.bitrate = 128 kbit/sec');
+        t.approximately(format.bitrate!, 320000, 1, 'average of one frame of 224 kbit/s, and the others of 320 kbit/s');
         t.strictEqual(format.numberOfChannels, 2, 'format.numberOfChannels 2 (stereo)');
 
         // t.strictEqual(format.codec, 'LAME3.91', 'format.codec');
@@ -299,7 +313,8 @@ describe('Parse MPEG', () => {
       function checkFormat(format: mm.IFormat) {
         t.deepEqual(format.tagTypes, ['ID3v2.3', 'ID3v1'], 'format.type');
         t.strictEqual(format.sampleRate, 44100, 'format.sampleRate = 44.1 kHz');
-        t.strictEqual(format.bitrate, 320000, 'format.bitrate = 128 kbit/sec');
+        t.strictEqual(format.codecProfile, 'VBR', 'format.codecProfile');
+        t.approximately(format.bitrate!, 215702, 1, 'average of the frames which are counted');
         t.strictEqual(format.numberOfChannels, 2, 'format.numberOfChannels 2 (stereo)');
       }
 
@@ -408,6 +423,71 @@ describe('Parse MPEG', () => {
   });
 
   describe('Calculate / read duration', () => {
+    describe('a stream which ends before the fourth frame', () => {
+      // Two MPEG 2.5 Layer III frames of 576 samples at 8 kHz, between an ID3v2.4 tag and an ID3v1 tag
+      const filePath = path.join(samplePath, 'mp3', 'pr-544-id3v24.mp3');
+      for (const duration of [true, false]) {
+        Parsers.forEach(parser => {
+          it(`${parser.description} counts its frames (duration: ${duration})`, async context => {
+            const { format } = await parser.parse(() => context.skip(), filePath, 'audio/mpeg', { duration });
+            assert.strictEqual(format.numberOfSamples, 2 * 576, 'format.numberOfSamples');
+            assert.approximately(format.duration!, 0.144, 1e-9, 'format.duration');
+          });
+        });
+      }
+
+      /** MPEG 2.5 Layer III frame of 72 bytes: 8 kbit/s, 8 kHz, 576 samples */
+      const shortFrame = () => {
+        const frame = Buffer.alloc(72);
+        frame.set([0xff, 0xe3, 0x18, 0x64]);
+        return frame;
+      };
+
+      for (const count of [1, 2, 3]) {
+        it(`counts ${count} frames without a trailing tag`, async () => {
+          const data = Buffer.concat(Array.from({ length: count }, shortFrame));
+          for (const duration of [true, false]) {
+            const { format } = await mm.parseBuffer(data, 'audio/mpeg', { duration });
+            assert.strictEqual(format.numberOfSamples, count * 576, `format.numberOfSamples (duration: ${duration})`);
+            assert.approximately(format.duration!, count * 0.072, 1e-9, `format.duration (duration: ${duration})`);
+          }
+        });
+      }
+
+      it('takes the samples per frame from the last complete frame', async () => {
+        // Two complete frames, then only the header of an MPEG-1 frame of 1152 samples
+        const data = Buffer.concat([shortFrame(), shortFrame(), Buffer.from([0xff, 0xfb, 0x90, 0x64])]);
+        for (const duration of [true, false]) {
+          const { format } = await mm.parseBuffer(data, 'audio/mpeg', { duration });
+          assert.strictEqual(format.numberOfSamples, 2 * 576, `format.numberOfSamples (duration: ${duration})`);
+          assert.approximately(format.duration!, 0.144, 1e-9, `format.duration (duration: ${duration})`);
+          assert.strictEqual(format.codec, 'MPEG 2.5 Layer 3', `format.codec (duration: ${duration})`);
+        }
+      });
+
+      it('reports no duration when junk after the frames resets the count', async () => {
+        // Two invalid frame headers after two frames: the re-sync discards the frames counted
+        const junk = Buffer.from([0xff, 0xe0, 0, 0, 0xff, 0xe0, 0, 0]);
+        const { format } = await mm.parseBuffer(Buffer.concat([shortFrame(), shortFrame(), junk]), 'audio/mpeg');
+        assert.isUndefined(format.duration, 'format.duration');
+      });
+
+      it('keeps the counted samples, not an estimate from the file size', async () => {
+        // MPEG-1 Layer III frames of 417 bytes (128 kbit/s, 44.1 kHz): an Info frame without flags,
+        // one audio frame, then 417 bytes of zeros
+        const frame = () => {
+          const data = Buffer.alloc(417);
+          data.set([0xff, 0xfb, 0x90, 0x64]);
+          return data;
+        };
+        const info = frame();
+        info.write('Info', 36, 'latin1');
+        const { format } = await mm.parseBuffer(Buffer.concat([info, frame(), Buffer.alloc(417)]), 'audio/mpeg');
+        assert.strictEqual(format.numberOfSamples, 2 * 1152, 'format.numberOfSamples');
+        assert.approximately(format.duration!, (2 * 1152) / 44100, 1e-9, 'format.duration');
+      });
+    });
+
     describe('headerless late VBR', () => {
       const filename = path.join(issueDir, 'mp3', 'late-vbr-no-xing.mp3');
       it('returns live MPEG metadata without waiting for duration or EOF', async () => {
@@ -532,6 +612,13 @@ describe('Parse MPEG', () => {
           };
           const read = tokenizer.readBuffer.bind(tokenizer);
           const ignore = tokenizer.ignore.bind(tokenizer);
+          const peek = tokenizer.peekBuffer.bind(tokenizer);
+          // The source ends within the frame at frameOffset, before its advertised size.
+          tokenizer.peekBuffer = async (buffer, options) => {
+            const available = frameOffset + 50 - (options?.position ?? tokenizer.position);
+            const length = Math.min(options?.length ?? buffer.length, Math.max(0, available));
+            return length === 0 ? 0 : peek(buffer, { ...options, length, mayBeLess: true });
+          };
           if (randomAccess) {
             tokenizer.readBuffer = (buffer, options) =>
               options?.length === 1 && options.position! > frameOffset ? Promise.resolve(0) : read(buffer, options);

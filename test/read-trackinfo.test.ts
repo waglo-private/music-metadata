@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { fromBuffer } from 'strtok3';
-import { assert } from 'vitest';
+import { fromBuffer, fromFile } from 'strtok3';
+import { assert, expect } from 'vitest';
 import { MetadataCollector } from '../lib/common/MetadataCollector.js';
 import { createAudioTrackInfo } from '../lib/common/TrackInfo.js';
 import * as mm from '../lib/index.js';
@@ -266,6 +266,9 @@ describe('format.trackInfo', () => {
       });
     }
 
+    /** A page with a payload has a 27-byte header and one lacing value; Opus track bitrates include both */
+    const pageFraming = 28;
+
     function page(serial: number, flags: number, granule: number, data: Uint8Array = new Uint8Array()): Uint8Array {
       const result = new Uint8Array(27 + (data.length > 0 ? 1 : 0) + data.length);
       const view = new DataView(result.buffer);
@@ -375,7 +378,11 @@ describe('format.trackInfo', () => {
               )
             : await mm.parseBuffer(data, { mimeType: 'audio/ogg' }, { duration: true });
           assert.lengthOf(format.trackInfo, 1);
-          assert.include(format.trackInfo[0], { id: 1, duration: 2, bitrate: ((19 + 16 + 40) * 8) / 2 });
+          assert.include(format.trackInfo[0], {
+            id: 1,
+            duration: 2,
+            bitrate: ((3 * pageFraming + 19 + 16 + 40) * 8) / 2
+          });
         }
       }
     });
@@ -393,7 +400,7 @@ describe('format.trackInfo', () => {
       assert.isUndefined(early.format.trackInfo[0].bitrate);
       const complete = await mm.parseBuffer(data, { mimeType: 'audio/ogg' }, { duration: true });
       assert.strictEqual(complete.format.trackInfo[0].duration, 13);
-      assert.strictEqual(complete.format.trackInfo[0].bitrate, ((19 + 16 + 13 * 40) * 8) / 13);
+      assert.strictEqual(complete.format.trackInfo[0].bitrate, ((15 * pageFraming + 19 + 16 + 13 * 40) * 8) / 13);
     });
 
     it('omits Opus bitrate when EOF arrives before the logical stream EOS', async () => {
@@ -426,7 +433,7 @@ describe('format.trackInfo', () => {
         page(2, 0, 48000 + 312, new Uint8Array(80))
       ]);
       const { format } = await mm.parseBuffer(data, { mimeType: 'audio/ogg' }, { duration: true });
-      assert.include(format.trackInfo[0], { id: 1, duration: 2, bitrate: ((19 + 16 + 40) * 8) / 2 });
+      assert.include(format.trackInfo[0], { id: 1, duration: 2, bitrate: ((3 * pageFraming + 19 + 16 + 40) * 8) / 2 });
       assert.include(format.trackInfo[1], { id: 2, duration: 1 });
       assert.isUndefined(format.trackInfo[1].bitrate);
     });
@@ -442,7 +449,7 @@ describe('format.trackInfo', () => {
       const early = await mm.parseBuffer(data, { mimeType: 'audio/ogg' });
       const complete = await mm.parseBuffer(data, { mimeType: 'audio/ogg' }, { duration: true });
       assert.strictEqual(early.format.trackInfo[0].duration, 12);
-      assert.strictEqual(early.format.trackInfo[0].bitrate, ((19 + 16 + 12 * 40) * 8) / 12);
+      assert.strictEqual(early.format.trackInfo[0].bitrate, ((14 * pageFraming + 19 + 16 + 12 * 40) * 8) / 12);
       assert.deepEqual(early.format.trackInfo, complete.format.trackInfo);
     });
 
@@ -460,7 +467,7 @@ describe('format.trackInfo', () => {
         pages.push(next);
       }
       const { format } = await mm.parseBuffer(Buffer.concat(pages), { mimeType: 'audio/ogg' });
-      assert.include(format.trackInfo[0], { id: 1, duration: 2, bitrate: ((19 + 16 + 40) * 8) / 2 });
+      assert.include(format.trackInfo[0], { id: 1, duration: 2, bitrate: ((3 * pageFraming + 19 + 16 + 40) * 8) / 2 });
       assert.isUndefined(format.trackInfo[1].bitrate);
     });
 
@@ -474,8 +481,8 @@ describe('format.trackInfo', () => {
         page(2, 4, 48000 + 312, new Uint8Array(80))
       ]);
       const { format } = await mm.parseBuffer(data, { mimeType: 'audio/ogg' }, { duration: true });
-      assert.include(format.trackInfo[0], { id: 1, duration: 2, bitrate: ((19 + 16 + 40) * 8) / 2 });
-      assert.include(format.trackInfo[1], { id: 2, duration: 1, bitrate: (19 + 16 + 80) * 8 });
+      assert.include(format.trackInfo[0], { id: 1, duration: 2, bitrate: ((3 * pageFraming + 19 + 16 + 40) * 8) / 2 });
+      assert.include(format.trackInfo[1], { id: 2, duration: 1, bitrate: (3 * pageFraming + 19 + 16 + 80) * 8 });
     });
 
     function theora(revision = 1, shift = 6, denominator = 1): Uint8Array {
@@ -675,7 +682,8 @@ describe('format.trackInfo', () => {
         frameRate: 30
       });
       assert.isUndefined(video.audio);
-      assert.include(audio, { id: 8012, type: TrackType.audio, codecName: 'Vorbis I', bitrate: 80000 });
+      assert.include(audio, { id: 8012, type: TrackType.audio, codecName: 'Vorbis I' });
+      assert.approximately(audio.bitrate, 64995.5, 1, 'average');
       assert.deepEqual(audio.audio, { channels: 2, samplingFrequency: 44100, numberOfSamples: 253952 });
       assert.approximately(audio.duration, 5.75855, 0.00001);
       assert.approximately(video.duration, 5.5666667, 0.000001);
@@ -685,5 +693,42 @@ describe('format.trackInfo', () => {
       assert.isTrue(format.hasAudio);
       assert.isTrue(format.hasVideo);
     });
+  });
+  describe('Kinds of tracks, known to an observer before the media data', () => {
+    for (const { file, hasAudio, hasVideo } of [
+      { file: 'mp4/frag_bunny.mp4', hasAudio: true, hasVideo: true },
+      { file: 'mp4/fragmented-duration.mp4', hasAudio: true, hasVideo: true },
+      { file: 'matroska/matroska-test-w1-test5-short.mkv', hasAudio: true, hasVideo: true },
+      { file: 'matroska/fixture-null.webm', hasAudio: false, hasVideo: true },
+      { file: 'matroska/alac-in-matroska-short.mka', hasAudio: true, hasVideo: false },
+      { file: 'ogg/audio.vorbis.ogg', hasAudio: true, hasVideo: false },
+      { file: 'ogg/ogg-theora-skeleton-v3.ogg', hasAudio: false, hasVideo: true }
+    ]) {
+      it(file, async () => {
+        const tokenizer = await fromFile(path.join(samplePath, file));
+        const known = new Error('The kinds of tracks are known');
+        let kinds: { hasAudio?: boolean; hasVideo?: boolean } | undefined;
+        try {
+          const parsing = mm.parseFromTokenizer(tokenizer, {
+            observer: ({ metadata }) => {
+              const { hasAudio, hasVideo } = metadata.format;
+              if (hasAudio !== undefined && hasVideo !== undefined) {
+                kinds = { hasAudio, hasVideo };
+                // Cancels the parsing
+                throw known;
+              }
+            }
+          });
+          await expect(parsing).rejects.toBe(known);
+          assert.deepEqual(kinds, { hasAudio, hasVideo });
+          assert.isBelow(tokenizer.position, (tokenizer.fileInfo.size as number) / 10, 'position in the file');
+          // The same as a complete parse gives
+          const { format } = await mm.parseFile(path.join(samplePath, file));
+          assert.deepEqual({ hasAudio: format.hasAudio, hasVideo: format.hasVideo }, kinds);
+        } finally {
+          await tokenizer.close();
+        }
+      });
+    }
   });
 });

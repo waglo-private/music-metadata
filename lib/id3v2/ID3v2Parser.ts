@@ -1,54 +1,42 @@
 import * as Token from 'token-types';
-import { getMaxChapterCount, getMaxMetadataEntries, readBuffer } from '../common/Allocation.js';
+import {
+  countMetadataEntries,
+  getMaxChapterCount,
+  getMaxMemoryAllocation,
+  getMaxMetadataEntries,
+  getMaxTotalEntries,
+  readBuffer
+} from '../common/Allocation.js';
 import { BasicParser } from '../common/BasicParser.js';
 import type { TagType } from '../common/GenericTagTypes.js';
+import { inflate } from '../common/Inflate.js';
 import type { IWarningCollector } from '../common/MetadataCollector.js';
 import type { AnyTagValue, IChapter, ITag } from '../type.js';
-import { getFrameHeaderLength, getId3v24FrameLength, readFrameHeader } from './FrameHeader.js';
-import { type Chapter, FrameParser, Id3v2ContentError, type ITextTag, type TableOfContents } from './FrameParser.js';
+import { mergeChainedTags } from './ChainedTags.js';
+import {
+  getFrameHeaderLength,
+  Id3v24FrameLengthResolver,
+  type IFrameHeader,
+  readFrameHeader,
+  removeUnsyncBytes,
+  stripFrameInfo
+} from './FrameHeader.js';
+import {
+  type Chapter,
+  FrameParser,
+  Id3v2ContentError,
+  Id3v2LimitError,
+  type ITextTag,
+  type TableOfContents
+} from './FrameParser.js';
 import { ID3v2Header, type ID3v2MajorVersion, type IID3v2header, UINT32SYNCSAFE } from './ID3v2Token.js';
 
 export interface FrameWarningCollector extends IWarningCollector {
   addWarning(message: string, recovery?: 'plain-frame-length'): void;
 }
 
-interface IFrameFlags {
-  status: {
-    tag_alter_preservation: boolean;
-    file_alter_preservation: boolean;
-    read_only: boolean;
-  };
-  format: {
-    grouping_identity: boolean;
-    compression: boolean;
-    encryption: boolean;
-    unsynchronisation: boolean;
-    data_length_indicator: boolean;
-  };
-}
-
-interface IFrameHeader {
-  id: string;
-  length: number;
-  flags?: IFrameFlags;
-}
-
 export class ID3v2Parser extends BasicParser {
-  public static removeUnsyncBytes(buffer: Uint8Array): Uint8Array {
-    let readI = 0;
-    let writeI = 0;
-    while (readI < buffer.length - 1) {
-      if (readI !== writeI) {
-        buffer[writeI] = buffer[readI];
-      }
-      readI += buffer[readI] === 0xff && buffer[readI + 1] === 0 ? 2 : 1;
-      writeI++;
-    }
-    if (readI < buffer.length) {
-      buffer[writeI++] = buffer[readI];
-    }
-    return buffer.subarray(0, writeI);
-  }
+  public static readonly removeUnsyncBytes = removeUnsyncBytes;
 
   private static readFrameData(
     uint8Array: Uint8Array,
@@ -56,20 +44,15 @@ export class ID3v2Parser extends BasicParser {
     majorVer: ID3v2MajorVersion,
     includeCovers: boolean,
     warningCollector: IWarningCollector,
-    maxEntries: number
+    maxEntries: number,
+    id3v23Separator: string | undefined
   ) {
-    const frameParser = new FrameParser(majorVer, warningCollector, maxEntries);
+    const frameParser = new FrameParser(majorVer, warningCollector, maxEntries, id3v23Separator);
     switch (majorVer) {
       case 2:
         return frameParser.readData(uint8Array, frameHeader.id, includeCovers);
       case 3:
       case 4:
-        if (frameHeader.flags?.format.unsynchronisation) {
-          uint8Array = ID3v2Parser.removeUnsyncBytes(uint8Array);
-        }
-        if (frameHeader.flags?.format.data_length_indicator) {
-          uint8Array = uint8Array.subarray(4, uint8Array.length);
-        }
         return frameParser.readData(uint8Array, frameHeader.id, includeCovers);
       default:
         throw makeUnexpectedMajorVersionError(majorVer);
@@ -89,7 +72,25 @@ export class ID3v2Parser extends BasicParser {
   private id3Header!: IID3v2header;
   private headerType!: TagType;
 
+  /** The frames of the tags which are read, by major version */
+  private readonly tags = new Map<ID3v2MajorVersion, ITag[][]>();
+
+  /** Entries held by the tags which are read: successive tags are kept until they are merged */
+  private entryCount = 0;
+
+  /** Major version of the last tag which has chapters */
+  private chapterMajor?: ID3v2MajorVersion;
+
   public async parse(): Promise<void> {
+    await this.readTag();
+    await this.addTags();
+  }
+
+  /**
+   * Read a tag, without adding it to the metadata.
+   * Of successive tags of the same version, the frames of the last tag replace those of the earlier ones.
+   */
+  public async readTag(): Promise<void> {
     const id3Header = await this.tokenizer.readToken(ID3v2Header);
 
     if (id3Header.fileIdentifier !== 'ID3') {
@@ -106,16 +107,41 @@ export class ID3v2Parser extends BasicParser {
 
     this.id3Header = id3Header;
 
-    this.headerType = `ID3v2.${id3Header.version.major}` as TagType;
-
-    await this.parseId3Data(id3Header.size);
+    const { major } = id3Header.version;
+    const tags = await this.parseId3Data(id3Header.size);
+    if (tags.some(({ id }) => id === 'CHAP')) {
+      this.chapterMajor = major;
+    }
+    const earlier = this.tags.get(major);
+    if (earlier) {
+      earlier.push(tags);
+    } else {
+      this.tags.set(major, [tags]);
+    }
     if (id3Header.version.major === 4 && id3Header.flags.footer) {
       await this.tokenizer.ignore(10); // The footer repeats the header
     }
+  }
 
-    // Post process
-    const chapters = this.mapId3v2Chapters(this.metadata.native[this.headerType]);
-    this.metadata.setFormat('chapters', chapters);
+  /** Add the tags which are read to the metadata */
+  public async addTags(): Promise<void> {
+    for (const [major, chain] of this.tags) {
+      const tags = mergeChainedTags(chain);
+      this.headerType = `ID3v2.${major}` as TagType;
+      await this.addFrames(tags);
+      if (major === 3) {
+        await this.mapRecordingDate(tags);
+      }
+      // The release date frame takes priority over a user defined one, regardless of frame order
+      const releaseDate = tags.findLast(tag => tag.id === 'TDRL')?.value;
+      if (Array.isArray(releaseDate) && releaseDate.at(-1)) {
+        await this.metadata.postMap(this.headerType, { id: 'releaseDate', value: releaseDate.at(-1) });
+      }
+      if (major === this.chapterMajor) {
+        this.metadata.setFormat('chapters', this.mapId3v2Chapters(this.metadata.native[this.headerType]));
+      }
+    }
+    this.tags.clear();
   }
 
   private static getExtendedHeaderSize(data: Uint8Array, major: ID3v2MajorVersion): number {
@@ -132,7 +158,7 @@ export class ID3v2Parser extends BasicParser {
     return extendedHeaderSize;
   }
 
-  public async parseId3Data(dataLen: number): Promise<void> {
+  private async parseId3Data(dataLen: number): Promise<ITag[]> {
     // Own the complete on-disk body before resynchronising, including custom tokenizer inputs.
     const uint8Array = await readBuffer(
       this.tokenizer,
@@ -141,9 +167,13 @@ export class ID3v2Parser extends BasicParser {
       undefined,
       message => new Id3v2ContentError(message)
     );
-    const tags = this.parseMetadata(uint8Array);
+    return this.parseMetadata(uint8Array);
+  }
+
+  private async addFrames(tags: ITag[]): Promise<void> {
     for (const tag of tags) {
       switch (tag.id) {
+        case 'TXX':
         case 'TXXX':
           if (tag.value) {
             await this.handleTag(tag, (tag.value as ITextTag).text, () => (tag.value as ITextTag).description);
@@ -154,9 +184,6 @@ export class ID3v2Parser extends BasicParser {
             ? Promise.all(tag.value.map(value => this.addTag(tag.id, value)))
             : this.addTag(tag.id, tag.value));
       }
-    }
-    if (this.id3Header.version.major === 3) {
-      await this.mapRecordingDate(tags);
     }
   }
 
@@ -225,6 +252,7 @@ export class ID3v2Parser extends BasicParser {
     if (header.flags.isExtendedHeader) {
       data = data.subarray(ID3v2Parser.getExtendedHeaderSize(data, header.version.major));
     }
+    const frameLengthResolver = new Id3v24FrameLengthResolver(data, maxEntries);
     let offset = 0;
     let frameCount = 0;
     while (true) {
@@ -252,7 +280,7 @@ export class ID3v2Parser extends BasicParser {
       offset += frameHeaderLength;
       const frameHeader = readFrameHeader(frameHeaderBytes, header.version.major, warnings);
       if (header.version.major === 4) {
-        const frameLength = getId3v24FrameLength(data, offset, frameHeaderBytes, frameHeader.length);
+        const frameLength = frameLengthResolver.getFrameLength(offset, frameHeaderBytes, frameHeader.length);
         if (frameLength !== frameHeader.length) {
           warnings.addWarning(
             `ID3v2.4 frame ${frameHeader.id} size is not a synchsafe integer, read it as a plain 32-bit integer`,
@@ -262,7 +290,7 @@ export class ID3v2Parser extends BasicParser {
         }
       }
       if (++frameCount > maxEntries) {
-        throw new Id3v2ContentError('Frame count exceeds entry limit');
+        throw new Id3v2LimitError('Frame count exceeds entry limit');
       }
 
       const frameDataBytes = data.subarray(offset, offset + frameHeader.length);
@@ -271,23 +299,67 @@ export class ID3v2Parser extends BasicParser {
     }
   }
 
-  private parseMetadata(data: Uint8Array): ITag[] {
+  /**
+   * Get the body of a frame, as it is without its format flags
+   * @param budget Number of bytes which may still be decompressed
+   * @returns The body, or undefined, with a warning, when it cannot be read
+   */
+  private async decodeFrame(
+    data: Uint8Array,
+    { id, flags }: IFrameHeader,
+    budget: { left: number }
+  ): Promise<Uint8Array | undefined> {
+    if (flags?.format.encryption) {
+      this.metadata.addWarning(`Encrypted ID3v2 frame ${id} skipped`);
+      return;
+    }
+    const body = stripFrameInfo(data, flags, this.id3Header.version.major);
+    if (!flags?.format.compression) {
+      return body;
+    }
+    if (id === 'APIC' && this.options.skipCovers) {
+      return;
+    }
+    try {
+      return await inflate(body, budget);
+    } catch (error) {
+      this.metadata.addWarning(
+        `Compressed ID3v2 frame ${id} skipped: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+  }
+
+  private async parseMetadata(data: Uint8Array): Promise<ITag[]> {
     const tags: ITag[] = [];
+    // All decompressed frames of a tag share the allocation limit
+    const inflateBudget = { left: getMaxMemoryAllocation(this.options) };
     for (const { frameHeader, frameDataBytes } of ID3v2Parser.frames(
       data,
       this.id3Header,
       this.metadata,
       getMaxMetadataEntries(this.options)
     )) {
+      let body: Uint8Array | undefined = frameDataBytes;
+      if (hasFormatFlags(frameHeader)) {
+        body = await this.decodeFrame(frameDataBytes, frameHeader, inflateBudget);
+        if (!body) {
+          continue;
+        }
+      }
       const values = ID3v2Parser.readFrameData(
-        frameDataBytes,
+        body,
         frameHeader,
         this.id3Header.version.major,
         !this.options.skipCovers,
         this.metadata,
-        getMaxMetadataEntries(this.options)
+        getMaxMetadataEntries(this.options),
+        this.options.id3v23Separator
       );
       if (values) {
+        this.entryCount += countMetadataEntries(values);
+        if (this.entryCount > getMaxTotalEntries(this.options)) {
+          throw new Id3v2LimitError('Total frame value count exceeds limit');
+        }
         tags.push({ id: frameHeader.id, value: values });
       }
     }
@@ -295,7 +367,7 @@ export class ID3v2Parser extends BasicParser {
   }
 
   /**
-   * Convert parsed ID3v2 chapter frames (CHAP / CTOC) to generic `format.chapters`.
+   * Convert parsed ID3v2 chapter frames (CHAP / CTOC) to common chapter metadata.
    *
    * This function expects the `native` tags already to contain parsed `CHAP` and `CTOC` frame values,
    * as produced by `FrameParser.readData`.
@@ -356,6 +428,19 @@ export class ID3v2Parser extends BasicParser {
 
     return chapters.length ? chapters : undefined;
   }
+}
+
+/** Whether the body of a frame is to be decoded. Checked for each frame: allocate nothing. */
+function hasFormatFlags({ flags }: IFrameHeader): boolean {
+  const format = flags?.format;
+  return (
+    format !== undefined &&
+    (format.grouping_identity ||
+      format.compression ||
+      format.encryption ||
+      format.unsynchronisation ||
+      format.data_length_indicator)
+  );
 }
 
 function makeUnexpectedMajorVersionError(majorVer: number): never {

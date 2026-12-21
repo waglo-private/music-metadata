@@ -20,6 +20,11 @@ function matches(data: Uint8Array, signature: string | readonly number[], offset
 
 export const apeTagPreamble = 'APETAGEX';
 
+/** Whether the data starts with an ISO file type box, whatever size it declares. */
+export function hasFileTypeBox(data: Uint8Array): boolean {
+  return matches(data, 'ftyp', 4);
+}
+
 export function getFileTypeBoxSize(data: Uint8Array): number {
   return matches(data, 'ftyp', 4) ? data[0] * 0x1000000 + data[1] * 0x10000 + data[2] * 0x100 + data[3] : 0;
 }
@@ -129,7 +134,10 @@ export function detectMediaSignature(data: Uint8Array, maxLeadingJunkBytes = 10)
   if (matches(data, 'OggS')) {
     return 'ogg';
   }
-  if (matches(data, 'RIFF') && matches(data, 'WAVE', 8)) {
+  if (matches(data, 'RIFF') && (matches(data, 'WAVE', 8) || matches(data, 'AVI ', 8))) {
+    return 'riff';
+  }
+  if ((matches(data, 'RF64') || matches(data, 'BW64')) && matches(data, 'WAVE', 8)) {
     return 'riff';
   }
   if (matches(data, 'FORM') && (matches(data, 'AIFF', 8) || matches(data, 'AIFC', 8))) {
@@ -152,6 +160,10 @@ export function detectMediaSignature(data: Uint8Array, maxLeadingJunkBytes = 10)
   }
   if (matches(data, 'caff')) {
     return 'caf';
+  }
+  // RFC 4867, section 5: the single-channel and multi-channel magic numbers of AMR and AMR-WB
+  if (matches(data, '#!AMR')) {
+    return 'amr';
   }
   if (matches(data, [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0, 0xaa, 0, 0x62, 0xce, 0x6c])) {
     return 'asf';

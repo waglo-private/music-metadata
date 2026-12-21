@@ -31,11 +31,11 @@ describe('write/core/patch', () => {
     });
 
     it('throws for invalid type', () => {
-      t.throws(() => textValues(123 as any), InvalidPatchError);
+      t.throws(() => textValues(123 as never), InvalidPatchError);
     });
 
     it('throws for array with non-string', () => {
-      t.throws(() => textValues(['a', 123 as any]), InvalidPatchError);
+      t.throws(() => textValues(['a', 123 as never]), InvalidPatchError);
     });
   });
 
@@ -99,7 +99,7 @@ describe('write/core/patch', () => {
     });
 
     it('throws for invalid comment', () => {
-      t.throws(() => normalizeComments(123 as any), InvalidPatchError);
+      t.throws(() => normalizeComments(123 as never), InvalidPatchError);
     });
   });
 
@@ -117,20 +117,68 @@ describe('write/core/patch', () => {
       t.deepEqual(validatePictures(pics), pics);
     });
 
+    it('retains format and data provided by accessors of a class', () => {
+      class Cover {
+        get format() {
+          return 'image/jpeg';
+        }
+        get data() {
+          return new Uint8Array([1, 2, 3]);
+        }
+      }
+      t.deepEqual(validatePictures([new Cover()]), [{ format: 'image/jpeg', data: new Uint8Array([1, 2, 3]) }]);
+    });
+
     it('throws for non-array', () => {
-      t.throws(() => validatePictures({} as any), InvalidPatchError);
+      t.throws(() => validatePictures({} as never), InvalidPatchError);
+    });
+
+    it('returns the validated format and data if an accessor returns another value the next time', () => {
+      const data = new Uint8Array([1, 2, 3]);
+      const reads = { format: 0, data: 0 };
+      class Cover {
+        get format() {
+          return reads.format++ === 0 ? 'image/jpeg' : '';
+        }
+        get data() {
+          return reads.data++ === 0 ? data : (undefined as unknown as Uint8Array);
+        }
+      }
+      t.deepEqual(validatePictures([new Cover()]), [{ format: 'image/jpeg', data }]);
+      t.deepEqual(reads, { format: 1, data: 1 });
+    });
+
+    it('validates the format before reading the data', () => {
+      let dataRead = false;
+      class Cover {
+        get format() {
+          return '';
+        }
+        get data(): Uint8Array {
+          dataRead = true;
+          throw new Error('data should not be read');
+        }
+      }
+      t.throws(() => validatePictures([new Cover()]), InvalidPatchError, 'picture[0].format');
+      t.strictEqual(dataRead, false, 'data read');
+    });
+
+    it('throws for a hole in a sparse array', () => {
+      const pics = [{ format: 'image/jpeg', data: new Uint8Array([1, 2, 3]) }];
+      pics[2] = pics[0];
+      t.throws(() => validatePictures(pics), InvalidPatchError, 'picture[1] must be an object');
     });
 
     it('throws for missing format', () => {
-      t.throws(() => validatePictures([{ data: new Uint8Array(), format: '' } as any]), InvalidPatchError);
+      t.throws(() => validatePictures([{ data: new Uint8Array(), format: '' } as never]), InvalidPatchError);
     });
 
     it('throws for empty format', () => {
-      t.throws(() => validatePictures([{ format: '', data: new Uint8Array() } as any]), InvalidPatchError);
+      t.throws(() => validatePictures([{ format: '', data: new Uint8Array() } as never]), InvalidPatchError);
     });
 
     it('throws for non-Uint8Array data', () => {
-      t.throws(() => validatePictures([{ format: 'image/jpeg', data: 'abc' } as any]), InvalidPatchError);
+      t.throws(() => validatePictures([{ format: 'image/jpeg', data: 'abc' } as never]), InvalidPatchError);
     });
   });
 
@@ -156,7 +204,7 @@ describe('write/core/patch', () => {
     });
 
     it('throws for non-object', () => {
-      t.throws(() => normalizeNumberPair('abc' as any, 'test'), InvalidPatchError);
+      t.throws(() => normalizeNumberPair('abc' as never, 'test'), InvalidPatchError);
     });
   });
 
@@ -179,7 +227,7 @@ describe('write/core/patch', () => {
     });
 
     it('throws for non-number', () => {
-      t.throws(() => requireNonNegativeIntegerOrNull('abc' as any, 'test'), InvalidPatchError);
+      t.throws(() => requireNonNegativeIntegerOrNull('abc' as never, 'test'), InvalidPatchError);
     });
   });
 });

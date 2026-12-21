@@ -59,7 +59,7 @@ export async function buildAsfUpdate(
   patch: InternalPatch,
   options: WriteOptions
 ): Promise<{ chunks: WriteChunk[]; paddingBytes: number }> {
-  if (options.replaceId3 || options.stripFlacId3) {
+  if (options.replaceId3) {
     throw new UnsupportedFeatureError('ASF does not support ID3 options');
   }
   if (options.padding !== undefined && (!Number.isSafeInteger(options.padding) || options.padding < 0)) {
@@ -218,7 +218,7 @@ export async function buildAsfUpdate(
     }
   }
   const needed = 30 + retained.reduce((sum, obj) => sum + objectSize(obj), 0);
-  paddingBytes = options.padding ?? Math.max(8192, oldSize - needed - 24);
+  paddingBytes = options.padding ?? 0;
   const size = needed + (paddingBytes ? 24 + paddingBytes : 0);
   const objectCount = retained.length + (paddingBytes ? 1 : 0);
   const totalObjects = objectCount + retained.reduce((sum, object) => sum + (object.children?.length ?? 0), 0);

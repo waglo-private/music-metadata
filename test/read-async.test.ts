@@ -48,10 +48,11 @@ describe('Observer updates during asynchronous parsing', () => {
 
     assert.deepEqual(
       events.map(tag => tag.id),
-      ['creationTime', 'creationTime', 'chapters', 'chapters']
+      ['creationTime', 'creationTime', 'chapters', 'chapters', 'chapters', 'chapters']
     );
     assert.strictEqual(collector.format.creationTime, creationTime);
     assert.strictEqual(collector.format.chapters, chapters);
+    assert.strictEqual(collector.common.chapters, chapters);
   });
 
   it('should notify format observers after storing each value', () => {
@@ -81,6 +82,7 @@ describe('Observer updates during asynchronous parsing', () => {
       { type: 'format', id: 'duration', value: undefined },
       { type: 'format', id: 'hasAudio', value: false },
       { type: 'format', id: 'creationTime', value: creationTime },
+      { type: 'common', id: 'chapters', value: chapters },
       { type: 'format', id: 'chapters', value: chapters },
       { type: 'format', id: 'tagTypes', value: [] },
       { type: 'format', id: 'trackInfo', value: [] }
@@ -285,16 +287,13 @@ describe('Observer updates during asynchronous parsing', () => {
     }
 
     for (const file of ['cest_invalid-id3-before-data.wav', 'cest_info-invalid-id3-no-cset.wav']) {
-      it(`should reject malformed ID3 before requesting audio: ${file}`, async () => {
+      it(`should warn about malformed ID3 and read the audio format: ${file}`, async () => {
         const source = await openSample(file);
-        try {
-          await mm.parseWebStream(source.stream, { mimeType: 'audio/wav' });
-          assert.fail('Expected an invalid ID3 error');
-        } catch (error) {
-          assert.instanceOf(error, mm.UnexpectedFileContentError);
-          assert.match((error as Error).message, /expected ID3-header/);
-        }
-        assert.isFalse(source.audioRequested());
+        const { format, native, quality } = await mm.parseWebStream(source.stream, { mimeType: 'audio/wav' });
+        assert.isTrue(quality.warnings.some(({ message }) => /expected ID3-header/.test(message)));
+        assert.isUndefined(native['ID3v2.3']);
+        assert.strictEqual(format.sampleRate, 8000);
+        assert.isAbove(format.duration!, 0);
       });
     }
   });
@@ -388,6 +387,11 @@ describe('Observer updates during asynchronous parsing', () => {
         id: 'date',
         type: 'common',
         value: '2010'
+      },
+      {
+        id: 'year',
+        type: 'common',
+        value: 2010
       },
       {
         id: 'trackNumber',

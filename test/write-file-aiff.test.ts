@@ -83,7 +83,9 @@ describe('AIFF ID3 writing', () => {
     for (const album of ['Odd', 'Even']) {
       const legacy = legacyTag(album);
       const input = aiff([chunk(id, legacy)]);
-      const output = await updateBuffer(input, patch, { padding: 0 });
+      // as theca asks (Robin, 2026-12-21): ID3v2.3 kept, several values joined with "/"
+      const asked = { padding: 0, id3Version: 3, id3v23Separator: '/' } as const;
+      const output = await updateBuffer(input, patch, asked);
       expect(Buffer.from(output).readUInt32BE(4)).toBe(output.length - 8);
       const written = chunks(output);
       expect(written.map(c => c.id)).toEqual(['COMM', 'ANNO', 'SSND', 'ID3 ']);
@@ -91,11 +93,11 @@ describe('AIFF ID3 writing', () => {
       const tag = written[3].data;
       expect([...tag.subarray(0, 6)]).toEqual([73, 68, 51, 3, 0, 0]);
       expect(tag.subarray(10, legacy.length)).toEqual(legacy.subarray(10));
-      const metadata = await parseBuffer(output, { mimeType: 'audio/aiff' });
+      const metadata = await parseBuffer(output, { mimeType: 'audio/aiff' }, { id3v23Separator: '/' });
       expect(metadata.format.tagTypes).toContain('ID3v2.3');
       expect(metadata.common.album).toBe(album);
       expect(metadata.common.artists).toEqual(patch.artists);
-      expect(Buffer.from(await updateBuffer(output, patch, { padding: 0 }))).toEqual(Buffer.from(output));
+      expect(Buffer.from(await updateBuffer(output, patch, asked))).toEqual(Buffer.from(output));
     }
   });
 
@@ -120,7 +122,7 @@ describe('AIFF ID3 writing', () => {
 
   it('upgrades an ID3v2.2 tag to ID3v2.3, or replaces it with explicit opt-in', async () => {
     const input = aiff([chunk('ID3 ', Buffer.from([73, 68, 51, 2, 0, 0, 0, 0, 0, 0]))]);
-    const upgraded = await updateBuffer(input, patch);
+    const upgraded = await updateBuffer(input, patch, { id3Version: 3, id3v23Separator: '/' });
     expect((await parseBuffer(upgraded, { mimeType: 'audio/aiff' })).format.tagTypes).toContain('ID3v2.3');
     const output = await updateBuffer(input, patch, { replaceId3: true });
     expect((await parseBuffer(output, { mimeType: 'audio/aiff' })).format.tagTypes).toContain('ID3v2.4');
@@ -152,7 +154,7 @@ describe('AIFF ID3 writing', () => {
     short.writeUInt32BE(whole.readUInt32BE(4) - 64, 4);
     const read = await parseBuffer(short, { mimeType: 'audio/aiff' });
     expect(read.common.album).toBe('Being John Malkovich');
-    const output = await updateBuffer(short, { title: 'Amphibian' }, { padding: 0 });
+    const output = await updateBuffer(short, { title: 'Amphibian' }, { padding: 0, id3Version: 3 });
     expect(Buffer.from(output).readUInt32BE(4)).toBe(output.length - 8);
     expect(chunks(output).map(c => c.id)).toEqual(['COMM', 'ANNO', 'SSND', 'ID3 ']);
     const { common: tags } = await parseBuffer(output, { mimeType: 'audio/aiff' });

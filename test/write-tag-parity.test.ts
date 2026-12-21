@@ -12,8 +12,7 @@ import {
   updateFile
 } from '../lib/index.js';
 import * as sourceModule from '../lib/write/core/source.js';
-import { COMMON_FIELDS } from '../lib/write/mapping/common.js';
-import { completePatch, fullCommon } from './helpers/common-tags.js';
+import { COMMON_FIELDS, completePatch, fullCommon } from './helpers/common-tags.js';
 import { makeFlac } from './helpers/flac.js';
 import { readTags } from './helpers/read.js';
 
@@ -166,7 +165,7 @@ describe('complete common-tag writing', () => {
     expect((await parseBuffer(updated)).common).toMatchObject(tags);
   });
 
-  it('accounts for every common tag in the public mapping inventory', () => {
+  it('includes an expected native name for every common tag', () => {
     expect(Object.keys(COMMON_FIELDS).sort()).toEqual(Object.keys(completePatch).sort());
   });
   for (const format of ['flac', 'mp3'] as const) {
@@ -215,14 +214,12 @@ describe('complete common-tag writing', () => {
 });
 
 const nativeOverrides: Record<string, string> = {
-  albumArtists: 'TXXX:ALBUMARTISTS',
-  isrcs: 'TSRC',
-  acoustId: 'TXXX:Acoustid Id',
   producers: 'TIPL',
   engineers: 'TIPL',
   arrangers: 'TIPL',
   mixers: 'TIPL',
   djMixers: 'TIPL',
+  gapless: 'COMM',
   trackNumber: 'TRCK',
   trackTotal: 'TRCK',
   discNumber: 'TPOS',
@@ -399,7 +396,7 @@ describe('lyrics patch semantics', () => {
   const nativeTags = (metadata: Awaited<ReturnType<typeof parseBuffer>>, id: string) =>
     metadata.native['ID3v2.4']?.filter(tag => tag.id === id) ?? [];
 
-  it('writes plain strings as English USLT and replaces synchronized lyrics', async () => {
+  it('writes plain strings as USLT of an unknown language and replaces synchronized lyrics', async () => {
     const synchronized = await updateBuffer(mp3(), {
       lyrics: {
         language: 'zho',
@@ -413,9 +410,7 @@ describe('lyrics patch semantics', () => {
 
     const output = await updateBuffer(synchronized, { lyrics: 'Plain lyrics' });
     const metadata = await parseBuffer(output, { mimeType: 'audio/mpeg' });
-    expect(nativeTags(metadata, 'USLT')).toEqual([
-      { id: 'USLT', value: { language: 'eng', descriptor: '', text: 'Plain lyrics' } }
-    ]);
+    expect(nativeTags(metadata, 'USLT')).toEqual([{ id: 'USLT', value: { descriptor: '', text: 'Plain lyrics' } }]);
     expect(nativeTags(metadata, 'SYLT')).toHaveLength(0);
   });
 
@@ -433,7 +428,7 @@ describe('lyrics patch semantics', () => {
     ]);
   });
 
-  it('keeps text and synchronized frames for a combined entry and replaces each form independently', async () => {
+  it('writes a text entry and a synchronized entry as a frame each, and replaces each form independently', async () => {
     const combined = {
       language: 'zho',
       descriptor: '原文',
@@ -442,7 +437,8 @@ describe('lyrics patch semantics', () => {
       timeStampFormat: 2,
       syncText: [{ text: '第一行', timestamp: 1250 }]
     } as const;
-    const both = await updateBuffer(mp3(), { lyrics: combined });
+    const { text, ...timed } = combined;
+    const both = await updateBuffer(mp3(), { lyrics: [{ language: 'zho', descriptor: '原文', text }, timed] });
     const bothMetadata = await parseBuffer(both, { mimeType: 'audio/mpeg' });
     expect(nativeTags(bothMetadata, 'USLT')).toHaveLength(1);
     expect(nativeTags(bothMetadata, 'SYLT')).toHaveLength(1);
@@ -508,7 +504,7 @@ describe('lyrics patch semantics', () => {
     expect(metadata.common.lyrics?.[0]?.descriptor).toBeUndefined();
   });
 
-  it('documents FLAC LRC normalization and keeps native LRC byte-identical', async () => {
+  it('keeps a stored FLAC LRC text, and writes milliseconds when a time changes', async () => {
     const input = makeFlac({ comments: [{ key: 'LYRICS', value: '[00:01.25]First' }] });
     const before = await parseBuffer(input, { mimeType: 'audio/flac' });
     expect(before.native.vorbis).toContainEqual({ id: 'LYRICS', value: '[00:01.25]First' });
@@ -517,7 +513,16 @@ describe('lyrics patch semantics', () => {
     const commonRoundTrip = await updateBuffer(input, { lyrics: before.common.lyrics ?? null });
     expect((await parseBuffer(commonRoundTrip, { mimeType: 'audio/flac' })).native.vorbis).toContainEqual({
       id: 'LYRICS',
-      value: '[00:01.250]First'
+      value: '[00:01.25]First'
+    });
+
+    const [entry] = before.common.lyrics!;
+    const edited = await updateBuffer(input, {
+      lyrics: [{ ...entry, text: undefined, syncText: [{ text: 'First', timestamp: 1300 }] }]
+    });
+    expect((await parseBuffer(edited, { mimeType: 'audio/flac' })).native.vorbis).toContainEqual({
+      id: 'LYRICS',
+      value: '[00:01.300]First'
     });
 
     const nativeRoundTrip = await updateBuffer(input, { native: { LYRICS: '[00:01.25]First' } });
@@ -681,14 +686,18 @@ describe('Windows replacement ownership', () => {
       });
       const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
         // Model Windows refusing replacement while the tokenizer owns an input handle.
-        if (opened.size) {
+        // The backup, which takes its place by a rename as well, is not an input.
+        if (opened.size && !String(to).endsWith('.bak')) {
           throw Object.assign(new Error('Input still open'), { code: 'EPERM' });
         }
         await rename(from, to);
       });
       try {
         await updateFile(target, { title: 'Windows replacement' }, { backup: true });
-        expect(renameSpy).toHaveBeenCalledOnce();
+        expect(renameSpy.mock.calls.map(([, to]) => path.basename(String(to)))).toEqual([
+          `audio.${format}.bak`,
+          `audio.${format}`
+        ]);
         expect(opened.size).toBe(0);
         expect((await readFile(`${target}.bak`)).equals(Buffer.from(original))).toBe(true);
         expect(preservedRegions(await readFile(target), format)).toEqual(preservedRegions(original, format));

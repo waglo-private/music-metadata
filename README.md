@@ -8,9 +8,9 @@
 # music-metadata
 
 > **This is a fork**, published as `@waglo-private/music-metadata` on a private registry. It is
-> [Borewit/music-metadata](https://github.com/Borewit/music-metadata) 13.0.2 with fixes to tag
-> writing that are not upstream yet (see [CHANGELOG.md](CHANGELOG.md)); the branch
-> `master-upstream` follows upstream's `master`. The examples below import from
+> [Borewit/music-metadata](https://github.com/Borewit/music-metadata) 13.6.3 with additions to tag
+> writing that are not upstream (see [Writing, the fork's additions](#writing-the-forks-additions)
+> and [CHANGELOG.md](CHANGELOG.md)); upstream's `master` was last merged on 2026-12-21. The examples below import from
 > `@waglo-private/music-metadata`. Developed with
 > [nub](https://nubjs.com/): `nub install`, `nub run compile-src:prod`, `nubx vitest run`.
 > Releases are made with Sampo (`.sampo/`).
@@ -20,45 +20,41 @@
 <img src="image/logo-music-metadata.jpg" width="60%" style="display: block; margin: auto;" alt="logo">
 
 `music-metadata` extracts tags, cover art and audio properties from files, streams,
-buffers and Blobs.
-It provides common field names across formats, plus access to
-native tags.
-It also edits tags and cover art in supported formats without
-re-encoding audio.
+buffers and Blobs in Node.js and browsers. Read common fields or native tags, and
+edit tags and cover art in supported formats without re-encoding audio.
 
 [Features](#features) · [Compatibility](#compatibility) · [Sponsoring](#sponsoring) · [Installation](#installation) · [Reading API](#reading-metadata) · [Parsing options](#ioptions-interface) · [Writing API](#writing-metadata) · [FAQ](#frequently-asked-questions)
 
 ## Features
 
-- **Common and native tags:** Read normalized fields across formats, or access the original tags.
-- **Audio properties:** Read duration, codec, bitrate, sample rate, bit depth and track information.
-- **Flexible input:** Read files, Node.js and web streams, buffers, Blobs and custom tokenizers.
-- **Metadata editing:** Update files in Node.js or return new buffers in Node.js and browsers.
-  See [Writing metadata](#writing-metadata) for supported formats.
-- **TypeScript support:** Typed metadata and a promise-based API.
+The API is promise-based and includes TypeScript types. Audio properties include
+duration, codec, [bitrate](https://wikipedia.org/wiki/Bit_rate), sample rate,
+[bit depth](https://wikipedia.org/wiki/Audio_bit_depth), track information and
+encoding profile (e.g. [CBR](https://en.wikipedia.org/wiki/Constant_bitrate), V0, V2).
+See [audio properties](#metadataformat) for details. Custom tokenizers are also
+supported.
 
-### Common metadata across formats
-
-Readers map native tags to normalized fields in metadata.common.
-For example, APEv2 Title, Vorbis TITLE, and ID3v2 TIT2 all map to title, regardless of the original tagging format.
-
-Simply choose which fields to update, and the writer maps those changes to the conventional tag format for the file.
-This follows a straightforward philosophy: **Read the past, write the future.**
-Legacy tag formats remain readable, while new metadata is written using modern, widely adopted standards.
+Native tags map to common fields in `metadata.common`: APEv2 `Title`, Vorbis
+`TITLE` and ID3v2 `TIT2` all become [`title`](https://borewit.github.io/music-metadata/doc/mapping/#title). Writers map common fields back to the
+file's conventional tag format. Legacy tags remain readable; new tags use current
+formats. Update files in Node.js or return new buffers in Node.js and browsers;
+see [Writing metadata](#writing-metadata) for supported formats.
 
 ![MediaFile reads native tags into common fields and saves those fields to the same audio file](./image/metadata-flow.svg)
 
 ### Support for audio file types
 
-The following formats support **reading**.
-For supported write formats and examples, see [Writing metadata](#writing-metadata).
+Supported **read** formats are listed below. See [Writing metadata](#writing-metadata)
+for write support and examples.
 
 | Audio format                                                              | Description                                               | Logo                                                                                             |
 |---------------------------------------------------------------------------|-----------------------------------------------------------|--------------------------------------------------------------------------------------------------|
 | [AIFF / AIFF-C](https://wikipedia.org/wiki/Audio_Interchange_File_Format) | Audio Interchange File Format                             | <img src="./image/logo-Apple_Computer_Logo_rainbow.svg" width="40" alt="Apple rainbow logo">     |
 | [AAC](https://en.wikipedia.org/wiki/Advanced_Audio_Coding)                | ADTS / Advanced Audio Coding                              | <img src="./image/logo-AAC_original.svg" width="40" alt="AAC logo">                              |
+| [AMR](https://wikipedia.org/wiki/Adaptive_Multi-Rate_audio_codec)         | Adaptive Multi-Rate speech, AMR and AMR-WB                |                                                                                                  |
 | [APE](https://wikipedia.org/wiki/Monkey's_Audio)                          | Monkey's Audio                                            | <img src="./image/logo-APE-AI.svg" width="40" alt="Monkey's Audio logo">                         |
 | [ASF](https://wikipedia.org/wiki/Advanced_Systems_Format)                 | Advanced Systems Format                                   |                                                                                                  |
+| [AVI](https://wikipedia.org/wiki/Audio_Video_Interleave)                  | Audio Video Interleave, RIFF container                    |                                                                                                  |
 | [BWF](https://en.wikipedia.org/wiki/Broadcast_Wave_Format)                | Extended WAV format for broadcast and archiving           |                                                                                                  |
 | [CAF](https://en.wikipedia.org/wiki/Core_Audio_File_Format)               | Core Audio File Format                                    | <img src="./image/logo-Apple_Computer_Logo_rainbow.svg" width="40" alt="Apple rainbow logo">     |
 | [DSDIFF](https://wikipedia.org/wiki/Direct_Stream_Digital)                | Philips DSDIFF                                            | <img src="./image/logo-DSD.svg" width="80" alt="DSD logo">                                       |
@@ -74,7 +70,7 @@ For supported write formats and examples, see [Writing metadata](#writing-metada
 | [Speex](https://wikipedia.org/wiki/Speex)                                 | Open-source speech codec optimized for VoIP               | <img src="./image/logo-Speex_2006.svg" width="80" alt="Speex logo">                              |
 | [Theora](https://en.wikipedia.org/wiki/Theora)                            | Open video compression format (typically paired with Ogg) | <img src="./image/logo-Theora_2007.svg" width="70" alt="Theora logo">                            |
 | [Vorbis](https://wikipedia.org/wiki/Ogg_Vorbis)                           | Vorbis audio compression                                  | <img src="./image/logo-Vorbis_many_fish_2005.svg" width="70" alt="Vorbis logo">                 |
-| [WAV](https://wikipedia.org/wiki/WAV)                                     | Uncompressed PCM audio in RIFF container                  |                                                                                                  |
+| [WAV](https://wikipedia.org/wiki/WAV)                                     | Uncompressed PCM audio in RIFF, RF64 or BW64 container    |                                                                                                  |
 | [WebM](https://wikipedia.org/wiki/WebM)                                   | WebM                                                      | <img src="./image/logo-WebM.svg" width="80" alt="Matroska logo">                                 |
 | [WV](https://wikipedia.org/wiki/WavPack)                                  | WavPack                                                   | <img src="./image/logo-wavpack.svg" width="60" alt="WavPack logo">                               |
 | [WMA](https://wikipedia.org/wiki/Windows_Media_Audio)                     | Windows Media Audio                                       | <img src="./image/logo-Windows_Media_Player_simplified.svg" width="40" alt="Windows Media logo"> |
@@ -82,35 +78,28 @@ For supported write formats and examples, see [Writing metadata](#writing-metada
 ### Supported tag headers
 
 Supported tag formats:
-- [APE](https://wikipedia.org/wiki/APE_tag)
-- [ASF](https://wikipedia.org/wiki/Advanced_Systems_Format)
+- [APE](https://wikipedia.org/wiki/APE_tag) ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=APEv2))
+- [ASF](https://wikipedia.org/wiki/Advanced_Systems_Format) ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=asf))
 - EXIF 2.3
-- [ID3](https://wikipedia.org/wiki/ID3): ID3v1, ID3v1.1, ID3v2.2, [ID3v2.3](http://id3.org/id3v2.3.0), [ID3v2.4](http://id3.org/id3v2.4.0-frames) and [ID3v2 Chapters 1.0](https://mutagen-specs.readthedocs.io/en/latest/id3/id3v2-chapters-1.0.html)
-- [iTunes](https://github.com/sergiomb2/libmp4v2/wiki/iTunesMetadata)
-- [RIFF](https://wikipedia.org/wiki/Resource_Interchange_File_Format)/INFO
-- [Vorbis comment](https://wikipedia.org/wiki/Vorbis_comment)
-- [AIFF](https://wikipedia.org/wiki/Audio_Interchange_File_Format)
-- [CAF](https://developer.apple.com/library/archive/documentation/MusicAudio/Reference/CAFSpec/CAF_spec/CAF_spec.html)
+- [ID3](https://wikipedia.org/wiki/ID3): ID3v1, ID3v1.1, ID3v2.2, [ID3v2.3](http://id3.org/id3v2.3.0), [ID3v2.4](http://id3.org/id3v2.4.0-frames) and [ID3v2 Chapters 1.0](https://mutagen-specs.readthedocs.io/en/latest/id3/id3v2-chapters-1.0.html) ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=ID3v1,ID3v2.2,ID3v2.3,ID3v2.4))
+- [iTunes](https://github.com/sergiomb2/libmp4v2/wiki/iTunesMetadata) ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=iTunes))
+- [RIFF](https://wikipedia.org/wiki/Resource_Interchange_File_Format)/INFO ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=exif))
+- [Vorbis comment](https://wikipedia.org/wiki/Vorbis_comment) ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=vorbis))
+- [AIFF](https://wikipedia.org/wiki/Audio_Interchange_File_Format) ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=AIFF))
+- [CAF](https://developer.apple.com/library/archive/documentation/MusicAudio/Reference/CAFSpec/CAF_spec/CAF_spec.html) ([mapping](https://borewit.github.io/music-metadata/doc/mapping/?formats=CAF))
 
 Supported lyric formats:
 - [LRC](https://en.wikipedia.org/wiki/LRC_(file_format))
 - Synchronized lyrics (SYLT)
 - Unsynchronized lyrics (USLT)
 
-Support for [MusicBrainz](https://musicbrainz.org/) tags as written by [Picard](https://picard.musicbrainz.org/).
-[ReplayGain](https://wiki.hydrogenaud.io/index.php?title=ReplayGain) tags are supported.
-
-### Audio format & encoding details
-
-Available [audio properties](#metadataformat) include:
-- [Bit rate](https://wikipedia.org/wiki/Bit_rate)
-- [Audio bit depth](https://wikipedia.org/wiki/Audio_bit_depth)
-- Duration
-- Encoding profile (e.g. [CBR](https://en.wikipedia.org/wiki/Constant_bitrate), V0, V2)
+Also reads [MusicBrainz](https://musicbrainz.org/) tags written by
+[Picard](https://picard.musicbrainz.org/) and
+[ReplayGain](https://wiki.hydrogenaud.io/index.php?title=ReplayGain) tags.
 
 ## Compatibility
 
-- **Node.js:** Requires [Node.js ≥ 22](https://nodejs.org/en/about/previous-releases).
+- **Node.js:** Requires [Node.js ≥ 20](https://nodejs.org/en/about/previous-releases).
 - **Browsers:** Use a module bundler.
   [File-system functions](#nodejs-specific-functions) are Node.js-only; buffer, Blob and web-stream [reading functions](#cross-platform-functions) are cross-platform.
 - **Modules:** [ESM](https://gist.github.com/sindresorhus/a39789f98801d908bbc7ff3ecc99d99c) since version 8.
@@ -120,19 +109,15 @@ Available [audio properties](#metadataformat) include:
 ## Online demos
 - [<img src="https://raw.githubusercontent.com/Borewit/audio-tag-analyzer-vite/master/public/favicon.svg" width="40" alt="Audio Tag Analyzer logo"> Audio Tag Analyzer](https://audio-tag-analyzer.netlify.app/) ([source code](https://github.com/Borewit/audio-tag-analyzer-vite))
 - [ICY Radio Stream Player](https://icy-radio-stream-player.netlify.app/)
-- Expected to be released soon: [Overtone](https://overtone.pro/) by [Johannes Schickling](https://github.com/schickling)
 
-Used by [around 50k+ GitHub projects](https://github.com/Borewit/music-metadata/network/dependents).
+See [projects using music-metadata](https://github.com/Borewit/music-metadata/network/dependents).
 
 ## Sponsoring
 
-Support the maintenance and development of `music-metadata`:
+Support maintenance and development by
+[sponsoring Borewit on GitHub](https://github.com/sponsors/Borewit) or buying me a coffee:
 
-- [Sponsor Borewit on GitHub](https://github.com/sponsors/Borewit)
-
-- Buy me a coffee:
-
-  <a href="https://www.buymeacoffee.com/borewit" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/default-orange.png" alt="Buy me A coffee" height="41" width="174"></a>
+<a href="https://www.buymeacoffee.com/borewit" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/default-orange.png" alt="Buy me A coffee" height="41" width="174"></a>
 
 <div align="center">
   <h2>Sponsors</h2>
@@ -167,8 +152,6 @@ npm install @waglo-private/music-metadata
 
 ### Reading metadata
 
-#### Overview
-
 Choose a function based on your input:
 
 | Input | Function | Environment |
@@ -186,8 +169,14 @@ with [common tags](#metadatacommon), [native tags](#metadatanativetyped),
 See [`IOptions`](#ioptions-interface) for parsing options and
 [Handling Parse Errors](#handling-parse-errors) for error handling.
 
+The optional `fileInfo` argument accepts a [MIME type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types)
+string or an `IFileInfo` object with optional `mimeType`, `size` (bytes) and `path` (filename).
+The parser detects the format from the content, falling back to the MIME type and
+then the filename extension when needed. Pass the size when known; some streamed
+formats need it to calculate duration.
+
 > [!NOTE]
-> Direct file access in Node.js is generally faster because it can 'jump' to various parts of the file without reading intermediate data.
+> File access in Node.js is generally faster than streaming because the parser can seek without reading intermediate data.
 
 #### Node.js specific functions
 These functions are available only in Node.js.
@@ -196,38 +185,17 @@ These functions are available only in Node.js.
 
 Reads metadata from a local audio file.
 
-###### Syntax
 ```ts
 parseFile(filePath: string, options?: IOptions): Promise<IAudioMetadata>
 ```
 
-###### Parameters
+`filePath` must resolve to a regular file; symlinks are supported. Directories,
+FIFOs (named pipes) and other non-regular objects reject with `NotRegularFileError`
+from `strtok3`.
+FIFOs are rejected without waiting for a writer. Use [`parseStream()`](#parsestream-function)
+for streamed audio or [parseBlob](#parseblob-function) for browser
+[File](https://developer.mozilla.org/en-US/docs/Web/API/File) objects.
 
-- `filePath`: `string`
-
-  Path to a local audio file.
-
-- `options`: [`IOptions`](#ioptions-interface) (optional)
-
-  Parsing options, such as duration calculation and skipping cover art.
-
-###### Returns
-
-- [`Promise<IAudioMetadata>`](#iaudiometadata-interface):
-
-  Parsed metadata.
-
-###### Usage Notes
-
-- The path must resolve to a regular file.
-  Symlinks to regular files are supported.
-  Directories, FIFOs (named pipes), and other non-regular filesystem objects are rejected with `NotRegularFileError` from `strtok3`.
-  FIFOs are rejected without waiting for a writer.
-  To parse streamed audio, use [`parseStream()`](#parsestream-function).
-
-- In browsers, use [parseBlob](#parseblob-function) for [File](https://developer.mozilla.org/en-US/docs/Web/API/File) objects.
-
-###### Example
 ```js
 import { parseFile } from '@waglo-private/music-metadata';
 import { inspect } from 'node:util';
@@ -248,40 +216,10 @@ import { inspect } from 'node:util';
 
 Reads metadata from a Node.js [`Readable`](https://nodejs.org/api/stream.html#class-streamreadable) stream.
 
-###### Syntax
 ```ts
 parseStream(stream: Readable, fileInfo?: IFileInfo | string, options?: IOptions): Promise<IAudioMetadata>
 ```
 
-###### Parameters
-- `stream`: `Readable`:
-
-  A Node.js [Readable](https://nodejs.org/api/stream.html#class-streamreadable) stream of audio bytes.
-
-- `fileInfo`: `IFileInfo` (optional)
-
-  File information or a MIME-type string.
-  The object may include:
-
-  - `mimeType`: A string representing the [MIME-type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) (e.g., `audio/mpeg`).
-
-    The parser identifies the format from the stream content. If the signature is inconclusive, it tries the MIME type and then the filename extension.
-
-  - `size`: The total size of the audio stream in bytes (useful for streams with a known length).
-
-  - `path`: A string representing the file path or filename.
-
-- `options`: [`IOptions`](#ioptions-interface) (optional)
-
-  Parsing options, such as duration calculation and skipping cover art.
-
-###### Returns
-
-- [`Promise<IAudioMetadata>`](#iaudiometadata-interface):
-
-  Parsed metadata.
-
-###### Example
 ```js
 import { parseStream } from '@waglo-private/music-metadata';
 import { createReadStream } from 'fs';
@@ -290,14 +228,13 @@ import { createReadStream } from 'fs';
   try {
     const audioStream = createReadStream('path/to/audio/file.mp3');
 
-    const metadata = await parseStream(audioStream, { mimeType: 'audio/mpeg'});
+    const metadata = await parseStream(audioStream, { mimeType: 'audio/mpeg' });
 
     console.log(metadata);
   } catch (error) {
     console.error('Error parsing metadata:', error.message);
   }
 })();
-
 ```
 
 #### Cross-platform functions
@@ -306,43 +243,12 @@ Custom tokenizers may have their own platform requirements.
 
 ##### `parseWebStream` function
 
-Reads metadata from a web `ReadableStream`, such as a `fetch` response body.
+Reads metadata from a web [ReadableStream](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream/ReadableStream)
+of `Uint8Array` chunks, such as a `fetch` response body.
 
-###### Syntax
 ```ts
 parseWebStream(webStream: ReadableStream<Uint8Array>, fileInfo?: IFileInfo | string, options?: IOptions): Promise<IAudioMetadata>
 ```
-
-###### Parameters
-
-- `webStream`: `ReadableStream<Uint8Array>`
-
-  A [ReadableStream](https://developer.mozilla.org/en-US/docs/Web/API/ReadableStream/ReadableStream) of `Uint8Array` audio chunks.
-
-- `fileInfo`: `IFileInfo` (optional)
-
-  File information or a MIME-type string.
-  The object may include:
-
-  - `mimeType`: A string representing the [MIME-type](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types) (e.g., `audio/mpeg`).
-
-    The parser identifies the format from the stream content. If the signature is inconclusive, it tries the MIME type and then the filename extension.
-
-  - `size`: The total size of the audio stream in bytes (useful for streams with a known length).
-
-  - `path`: A string representing the file path or filename.
-
-- `options`: [`IOptions`](#ioptions-interface) (optional)
-
-  Parsing options, such as duration calculation and skipping cover art.
-
-###### Returns
-
-- [`Promise<IAudioMetadata>`](#iaudiometadata-interface):
-
-  Parsed metadata.
-
-###### Example
 
 ```js
 import { parseWebStream } from '@waglo-private/music-metadata';
@@ -356,7 +262,7 @@ import { parseWebStream } from '@waglo-private/music-metadata';
 
     const metadata = await parseWebStream(response.body, {
       mimeType: response.headers.get('Content-Type'),
-      size // Important to pass the content-length
+      size // Pass the content length when available
     });
 
     console.log(metadata);
@@ -370,32 +276,13 @@ Pass the [`fetch`](https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API) r
 
 ##### `parseBlob` function
 
-Parses metadata from an audio file represented as a [Blob](https://developer.mozilla.org/en-US/docs/Web/API/Blob).
-This function reads slices of the Blob and supports both browser File objects and Node.js Blob objects.
+Reads metadata from a [Blob](https://developer.mozilla.org/en-US/docs/Web/API/Blob)
+or browser `File` using Blob slices.
+The Blob's size and MIME type are passed to the parser.
 
-###### Syntax
 ```ts
 parseBlob(blob: Blob, options?: IOptions): Promise<IAudioMetadata>
 ```
-
-###### Parameters
-
-- `blob`: [Blob](https://developer.mozilla.org/en-US/docs/Web/API/Blob)
-
-  A Blob or user-selected File containing audio data.
-  Its size and MIME type are passed to the parser.
-
-- `options`: [`IOptions`](#ioptions-interface) (optional)
-
-  Parsing options, such as duration calculation and skipping cover art.
-
-###### Returns
-
-- [`Promise<IAudioMetadata>`](#iaudiometadata-interface):
-
-  Parsed metadata.
-
-###### Example
 
 ```js
 import { parseBlob } from '@waglo-private/music-metadata';
@@ -417,30 +304,9 @@ import { parseBlob } from '@waglo-private/music-metadata';
 
 Reads metadata from audio bytes held in a [Uint8Array](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Uint8Array) or Node.js [Buffer](https://nodejs.org/api/buffer.html).
 
-###### Syntax
 ```ts
 parseBuffer(uint8Array: Uint8Array, fileInfo?: IFileInfo | string, options?: IOptions): Promise<IAudioMetadata>
 ```
-
-###### Parameters
-- `uint8Array`: [Uint8Array](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Uint8Array)
-
-  Audio bytes as a [Uint8Array](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Uint8Array).
-
-- `fileInfo`: `IFileInfo` | `string` (optional)
-
-  File information such as `mimeType` and `size`, or a MIME-type string.
-
-- `options`: [`IOptions`](#ioptions-interface) (optional)
-
-  Parsing options, such as duration calculation and skipping cover art.
-
-###### Returns
-- [`Promise<IAudioMetadata>`](#iaudiometadata-interface):
-
-  Parsed metadata.
-
-###### Example
 
 ```js
 import { parseBuffer } from '@waglo-private/music-metadata';
@@ -461,29 +327,13 @@ import fs from 'fs';
 ##### `parseFromTokenizer` function
 Reads metadata through a [strtok3](https://github.com/Borewit/strtok3) `ITokenizer` for custom data sources, including S3 objects and HTTP range requests.
 
-Compatible tokenizers include:
-- [streaming-http-token-reader](https://github.com/Borewit/streaming-http-token-reader) for chunked HTTP(S) reading, using [HTTP range requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Range_requests).
+Use [streaming-http-token-reader](https://github.com/Borewit/streaming-http-token-reader)
+for chunked HTTP(S) reads with [HTTP range requests](https://developer.mozilla.org/en-US/docs/Web/HTTP/Range_requests).
 
-###### Syntax
 ```ts
 parseFromTokenizer(tokenizer: ITokenizer, options?: IOptions): Promise<IAudioMetadata>
 ```
 
-###### Parameters
-- `tokenizer: ITokenizer`
-
-  An `ITokenizer` providing access to the audio bytes.
-
-- `options`: [`IOptions`](#ioptions-interface) (optional)
-
-  Parsing options, such as duration calculation and skipping cover art.
-
-###### Returns
-- [`Promise<IAudioMetadata>`](#iaudiometadata-interface):
-
-  Parsed metadata.
-
-###### Example
 ````js
 import { fromNodeProviderChain } from '@aws-sdk/credential-providers';
 import { S3Client } from '@aws-sdk/client-s3';
@@ -516,36 +366,31 @@ async function readMetadata() {
 
 readMetadata();
 ````
-###### Additional Resources
-- [strtok3](https://github.com/Borewit/strtok3) - Learn more about the `ITokenizer` interface and how to implement it for various use cases.
-- [AWS SDK for JavaScript](https://aws.amazon.com/sdk-for-javascript/) - Documentation on using the AWS SDK to interact with S3 and other AWS services.
-- [@tokenizer/s3](https://github.com/Borewit/tokenizer-s3) - Example of `ITokenizer` implementation.
+
+See [strtok3](https://github.com/Borewit/strtok3) for the `ITokenizer` interface,
+and [@tokenizer/s3](https://github.com/Borewit/tokenizer-s3) and the
+[AWS SDK for JavaScript](https://aws.amazon.com/sdk-for-javascript/) for S3 access.
 
 #### Handling Parse Errors
 
-`music-metadata` exports custom error classes that extend JavaScript `Error`.
-Parsing can also reject with other errors, such as filesystem, stream, or tokenizer errors.
-Handle caught values as `unknown` in TypeScript and narrow them before accessing error properties.
-
-##### Union of Parse Errors
-
-The `UnionOfParseErrors` type groups the following library error classes; it does not describe every possible rejection:
+Parsing can reject with the library's exported `Error` subclasses or filesystem,
+stream and tokenizer errors. In TypeScript, treat caught values as `unknown` and
+narrow them before accessing properties. `UnionOfParseErrors` covers only the
+library errors, not every possible rejection:
 ```ts
 export type UnionOfParseErrors =
-  | CouldNotDetermineFileTypeError
-  | UnsupportedFileTypeError
-  | UnexpectedFileContentError
-  | FieldDecodingError
-  | InternalParserError;
+        | CouldNotDetermineFileTypeError
+        | UnsupportedFileTypeError
+        | UnexpectedFileContentError
+        | FieldDecodingError
+        | InternalParserError;
 ```
 
-##### Error Types
-
-- `CouldNotDetermineFileTypeError`: Raised when the file type cannot be determined.
-- `UnsupportedFileTypeError`: Raised when an unsupported file type is encountered.
-- `UnexpectedFileContentError`: Raised when the file content does not match the expected format.
-- `FieldDecodingError`: Raised when a specific field in the file cannot be decoded.
-- `InternalParserError`: Raised for internal parser errors.
+- `CouldNotDetermineFileTypeError`: The file type could not be detected.
+- `UnsupportedFileTypeError`: The detected file type is unsupported.
+- `UnexpectedFileContentError`: The content does not match the expected format.
+- `FieldDecodingError`: A metadata field could not be decoded.
+- `InternalParserError`: An internal parser error occurred.
 
 #### Other functions
 
@@ -558,23 +403,16 @@ Each value is an array of tag values.
 orderTags(nativeTags: ITag[]): INativeTagDict
 ```
 
-Known identifiers in every supported native tag format have value types: ID3v1,
-ID3v2.2/2.3/2.4, Vorbis (including FLAC/Opus/Speex), APEv2, ASF, MP4/iTunes,
-RIFF INFO/BWF (`exif`), Matroska, AIFF and CAF.
-Passing a typed native list to
-`orderTags` preserves those types: ID3 `TIT2` and Vorbis `TITLE` values are strings,
-ID3 `APIC` values are pictures, and `MCDI` values are `Uint8Array`s.
-ASF, APEv2,
-MP4 and Matroska can store different datatypes under the same identifier, so their
-value types include the corresponding alternatives and may need narrowing.
+Typed lists retain their value types: ID3 `TIT2` and Vorbis `TITLE` are strings,
+`APIC` values are pictures and `MCDI` values are `Uint8Array`s. Known identifiers
+are typed for ID3v1, ID3v2.2/2.3/2.4, Vorbis (FLAC/Opus/Speex), APEv2, ASF,
+MP4/iTunes, RIFF INFO/BWF (`exif`), Matroska, AIFF and CAF. ASF, APEv2, MP4 and
+Matroska allow multiple value types per identifier, which may need narrowing.
 
-The original `metadata.native` lists keep unrestricted identifiers and `unknown`
-values for backward compatibility.
-For typed access to parsed metadata, use the
-always-present [`metadata.nativeTyped`](#metadatanativetyped) dictionary view.
-`orderTags` still groups raw lists without guessing their value types.
-Custom maps can be
-supplied through `INativeTag` and `INativeTagDict` generics.
+Raw `metadata.native` lists retain `unknown` values for backward compatibility;
+`orderTags` groups them without inferring types. For typed parsed tags, use
+[`metadata.nativeTyped`](#metadatanativetyped). Custom type maps are supported
+through the `INativeTag` and `INativeTagDict` generics.
 
 ```js
 import { parseFile, orderTags } from '@waglo-private/music-metadata';
@@ -591,16 +429,45 @@ import { inspect } from 'util';
 })();
 ```
 
+##### `lyricsToLrc` and `lrcToLyrics` functions
+
+Convert a lyrics entry, such as an entry of `common.lyrics`, to [LRC](https://en.wikipedia.org/wiki/LRC_(file_format)) text and back.
+A translation is a separate entry of `common.lyrics`, with its own `descriptor` or `language`.
+
+```ts
+lyricsToLrc(lyrics: ILyricsTag, options?: { wordTimes?: boolean }): string | undefined
+lrcToLyrics(lrc: string, options?: { wordTimes?: boolean }): ILyricsTag | undefined
+```
+
+`lyricsToLrc` joins words or syllables with their own time, as ID3 `SYLT` may hold, to lines with the time of their first word,
+when line breaks mark the lines.
+It returns `undefined` for lyrics without timestamps in milliseconds, or which LRC cannot hold;
+`lrcToLyrics` returns `undefined` for text without LRC time tags. LRC ID tags, such as `[ar:Artist]`, are not kept.
+
+With `wordTimes: true` the time of each word is kept, as enhanced LRC has it: `[00:01.000]<00:01.000>Strang<00:01.300>ers`.
+`lrcToLyrics` then gives an entry per word.
+Not every player reads these word time tags.
+
+```js
+import { parseFile, lyricsToLrc } from '@waglo-private/music-metadata';
+
+const { common } = await parseFile(filePath);
+const lrc = common.lyrics?.[0] ? lyricsToLrc(common.lyrics[0]) : undefined;
+```
+
 ##### `ratingToStars` function
 
-   Can be used to convert the normalized rating value to the 0..5 stars, where 0 an undefined rating, 1 the star the lowest rating and 5 the highest rating.
+Converts a normalized rating to 0–5 stars: 0 means unrated, 1 is the lowest rating
+and 5 is the highest.
 
-   ```ts
-   ratingToStars(rating: number | undefined): number
-   ```
+```ts
+ratingToStars(rating: number | undefined): number
+```
+
 ##### `selectCover` function
 
-Select a [cover image](#access-cover-art) based on image type, otherwise the first picture in the file.
+Selects a [cover image](#access-cover-art) by picture type, falling back to the
+first picture.
 
 ```ts
 export function selectCover(pictures?: IPicture[]): IPicture | null
@@ -610,119 +477,137 @@ export function selectCover(pictures?: IPicture[]): IPicture | null
 import { parseFile, selectCover } from '@waglo-private/music-metadata';
 
 (async () => {
-  const {common} = await parseFile(filePath);
-  const cover = selectCover(common.picture); // pick the cover image
-}
-)();
- ```
+  const { common } = await parseFile(filePath);
+  const cover = selectCover(common.picture);
+})();
+```
 
 ##### `getSupportedMimeTypes` function
 
-Returns a list of supported MIME-types.
-This may include some MIME-types which are not formally recognized.
+Returns supported MIME types, including some unofficial types.
 See [Support for audio file types](#support-for-audio-file-types) for the supported formats.
 
 #### `IOptions` Interface
 - `duration`: `boolean` (default: `false`)
 
-  When `true`, the parser will read the entire media file _if necessary_ to determine the duration.
-  This is only applicable in cases where duration cannot be reliably inferred without full file analysis.
-  Note that enabling this option **does not guarantee** that duration will be available,
-  only that the parser will attempt to calculate it when possible, even if it requires reading the full file.
+  Allows extra scanning, up to the entire file, to calculate duration when needed.
+  [`format.duration`](#metadataformat) may already be available without this option;
+  enabling it does not guarantee a result.
 
-  For Matroska/WebM files, including `MediaRecorder` recordings, this recovers missing duration from block timestamps while skipping encoded frame data.
-  Existing duration metadata is preserved, and recovered track durations appear in [`format.trackInfo`](#metadataformattrackinfo).
-  Estimates may be approximate; a single block without duration information remains unknown.
+  For a chained Ogg file, such as a recorded radio stream, the durations of its parts are added up;
+  the tags are those of the first part. For Ogg Vorbis, `format.bitrate` is the average
+  bitrate with this option, and the nominal bitrate without.
+
+  For Matroska/WebM, including `MediaRecorder` recordings, missing duration is
+  estimated from block timestamps without reading encoded frames. Existing
+  duration is preserved; recovered track durations appear in
+  [`format.trackInfo`](#metadataformattrackinfo). Estimates may be approximate;
+  a single block without duration information remains unknown.
+
+- `estimateCbrDuration`: `boolean` (default: `false`)
+
+  With `duration`, takes the duration of a constant bitrate MPEG audio stream
+  without a VBR header from the file size, instead of counting all its frames,
+  as already happens without `duration`. Much faster on large files, but junk or
+  damaged data between the frames makes the estimate deviate from the decoded
+  duration, typically by a fraction of a second.
+
+- `signal`: `AbortSignal`
+
+  Stops reading when it is aborted, and rejects with its `reason`:
+
+  ```js
+  await parseFile('audio.mp3', { duration: true, signal: AbortSignal.timeout(1000) });
+  ```
+
+- `id3v23Separator`: `string` (default: `'/'`)
+
+  Separator of multiple values in an ID3v2.2 or ID3v2.3 text frame, such as two
+  artists in `TPE1`. Set it to the separator configured in the tagger, or to `''`
+  to keep each value whole, such as "AC/DC". ID3v2.4 values are separated by nulls.
 
 - `includeChapters`: `boolean` (default: `false`)
-  When `true`, the MP4 parser reads [QuickTime chapter tracks and Nero `chpl` chapter lists](#metadataformatchapters).
-  A usable QuickTime chapter track takes precedence over a Nero list.
-  Files, buffers, and Blobs support chapters whether `moov` appears before or after `mdat`.
-  For forward-only streams, `moov` must appear before the chapter data.
+  Reads MP4 [QuickTime chapter tracks and Nero `chpl` lists](#metadatacommonchapters),
+  preferring a usable QuickTime track. Files, buffers and Blobs support either
+  `moov`/`mdat` order; forward-only streams require `moov` before the chapter data.
 
 - `maxChapterCount`: `number` (default: `1000`)
 
-  Maximum chapters returned from QuickTime/Nero MP4 and ID3v2 chapter lists.
-  Must be a positive safe integer.
-  Excess chapters are omitted with a warning.
-  MP4 chapters still require `includeChapters: true`.
+  Maximum chapters returned from QuickTime/Nero MP4, ID3v2 and Vorbis comment lists. Must be a
+  positive safe integer; excess chapters are omitted with a warning. MP4 chapters
+  also require `includeChapters: true`.
 
 - `maxMemoryAllocation`: `number` (default: `67108864`, 64 MiB)
 
-  Maximum bytes buffered for a single metadata payload, accumulated Ogg packet, or tokenizer stream lookahead.
-  Must be a positive safe integer.
-  Parsing rejects payloads above this limit before allocating them.
-  The parser configures this limit once on its `strtok3` tokenizers, including tokenizers for embedded tags.
-  Reader format detection probes up to 16 bytes at a time, bounded by this limit. After a leading ID3v2 tag, the reader scans extra zero bytes with a fixed 2 KiB buffer before detecting the next tag or audio container. Cover art MIME-type detection inspects the available artwork bytes.
-  Oversized tokenizer allocations or stream lookahead reject with `strtok3.BufferSizeError`.
-  When using [`parseFromTokenizer()`](#parsefromtokenizer-function), also configure `maxBufferSize` on the supplied tokenizer at creation.
-  Increase it for files with unusually large metadata or cover art, or lower it for constrained environments.
-  Audio/video data that is skipped does not count toward this limit.
-  This does not cap total process memory:
-  decoded metadata, multiple retained tags, and temporary copies can require additional memory.
+  Maximum bytes buffered for one metadata payload, accumulated Ogg packet or
+  tokenizer stream lookahead. Must be a positive safe integer. Oversized payloads
+  are rejected before allocation; tokenizer allocations and lookahead reject with
+  `strtok3.BufferSizeError`.
+
+  The limit applies to the parser's `strtok3` tokenizers, including embedded tags.
+  With [`parseFromTokenizer()`](#parsefromtokenizer-function), also set
+  `maxBufferSize` when creating the supplied tokenizer. Increase the limit for
+  large metadata or cover art, or lower it in memory-constrained environments.
+  Skipped audio/video data does not count. This is not a total memory cap:
+  decoded metadata, retained tags and temporary copies need additional memory.
 
 - `maxMetadataEntries`: `number` (default: `100000`)
 
-  Maximum entries in an individual decoded user metadata list or table.
-  Must be a positive safe integer.
-  This count is independent of `maxMemoryAllocation` and does not limit total collected metadata or process memory.
+  Maximum entries per decoded user metadata list or table. Must be a positive
+  safe integer. Independent of `maxMemoryAllocation`; it does not cap process
+  memory. All tags of a file together may hold 100000 entries, or
+  `maxMetadataEntries` if that is higher.
+
+- `maxWarnings`: `number` (default: `1000`)
+
+  Maximum warnings kept in `quality.warnings`. Must be a positive safe integer.
+  Further warnings are omitted, which a final warning tells.
 
 - `mkvUseIndex`: `boolean` (default: `false`)
 
-  When `true`, the parser uses the SeekHead index in Matroska (MKV) files to skip segment and cluster elements.
-  This experimental feature can improve performance, but:
-  - Metadata not listed in the SeekHead may be skipped.
-  - If the SeekHead is missing, this option has no effect.
+  Uses Matroska's SeekHead index to skip segment and cluster elements. Experimental:
+  metadata absent from the index may be missed; without a SeekHead, it has no effect.
 
-  For large MKV files on network shares, use `parseFile(filePath, { mkvUseIndex: true })`
-  when the file's SeekHead index is reliable.
-  The default traversal reads every cluster header,
-  so network latency can dominate even though the audio/video payloads are skipped.
+  Useful for large MKV files on network shares with a reliable index. Default
+  traversal reads every cluster header, so network latency can dominate even
+  though audio/video payloads are skipped.
 
 - `observer`: `(update: IMetadataEvent) => void`:
 
-  Callback function triggered when common tags or format properties are updated during parsing.
-  Allows real-time monitoring of metadata as it becomes available.
-  The callback runs synchronously after the update; returned promises are not awaited.
-  Repeated assignments of unchanged primitive format values do not trigger callbacks.
-  Keep callback work lightweight, or batch expensive operations in the consuming application.
+  Called synchronously after common tags or format properties change. Returned
+  promises are not awaited; unchanged primitive format values do not trigger
+  callbacks. Keep it lightweight or batch expensive work in your application.
+
+  Throw from the observer to cancel parsing; the parse call rejects with that
+  error. For MP4, Matroska and Ogg, `format.hasAudio` and `format.hasVideo` are
+  both set once the tracks are known.
 
 - `skipCovers`: `boolean` (default: `false`)
 
-  When `true`, embedded cover art (images) will not be extracted.
-  Useful for reducing memory and processing when cover images are unnecessary.
-  MP4 JPEG/PNG bodies are skipped before buffering, so skipped artwork may exceed
-  `maxMemoryAllocation`.
-  Buffered metadata values remain subject to that limit.
+  Skips embedded cover art to reduce memory use and processing. MP4 JPEG/PNG data
+  is skipped before buffering and may exceed `maxMemoryAllocation`; buffered
+  metadata remains subject to the limit.
 
 - `skipPostHeaders`: `boolean` (default: `false`)
-  When `true`, tag headers located at the end of the file will not be read.
-  This is particularly beneficial for streaming input, as it avoids the need to read the entire stream.
-
-> [!NOTE]
-> - [`format.duration`](#metadataformat) may be available without enabling `duration`.
->   Set `duration: true` to allow additional scanning when needed; duration can still be unavailable.
-> - Using `mkvUseIndex` can improve performance in Matroska files, but be aware of potential side effects, such as missing metadata due to skipped elements.
+  Skips the ID3v1, Lyrics3 and APEv2 tags at the end of MPEG, FLAC and DSF files
+  when other tags were found, so a stream is not read to its end.
 
 #### `IAudioMetadata` interface
 
 The returned `IAudioMetadata` object contains:
-- [`metadata.format`](#metadataformat) Audio format information
-- [`metadata.common`](#metadatacommon) Normalized tag fields shared across formats.
-- [`metadata.format.trackInfo`](#metadataformattrackinfo) Describes individual audio and video tracks when available.
-- `metadata.native` Maps each tag format to an array of native (original) tags found in the parsed audio file.
-- [`metadata.nativeTyped`](#metadatanativetyped) Provides typed dictionaries of the same native values, grouped by format and identifier.
-- `metadata.quality.warnings` Contains non-fatal parsing warnings, each with a `message` string.
+- [`metadata.format`](#metadataformat): Audio properties.
+- [`metadata.common`](#metadatacommon): Normalized tags shared across formats.
+- [`metadata.format.trackInfo`](#metadataformattrackinfo): Individual audio and video tracks, when available.
+- `metadata.native`: Original tag arrays, grouped by format.
+- [`metadata.nativeTyped`](#metadatanativetyped): Typed dictionaries of the same values, grouped by format and identifier.
+- `metadata.quality.warnings`: Non-fatal parsing warnings with a `message` string.
 
 ##### `metadata.nativeTyped`
 
-This property is always available, even when no native tags were found.
-Known
-identifiers have format-specific types; custom identifiers and formats remain
-accessible with `unknown` values.
-Each entry is an array, preserving duplicate
-values in their original order.
-Missing formats and identifiers are `undefined`.
+Always present, even when no native tags were found. Known identifiers have
+format-specific types; custom identifiers and formats have `unknown` values.
+Each entry is an array that preserves duplicates and their order. Missing formats
+and identifiers are `undefined`.
 
 ```ts
 const metadata = await parseFile(filePath);
@@ -731,29 +616,21 @@ const pictures = metadata.nativeTyped['ID3v2.4']?.APIC; // IPicture[] | undefine
 const custom = metadata.nativeTyped.vorbis?.MY_CUSTOM_TAG; // unknown[] | undefined
 ```
 
-The view is built lazily on each property access, including in observer callbacks.
-Read it once and reuse the snapshot when performing several lookups.
-Dictionaries
-and arrays are newly allocated; pictures, binary data and other structured values
-are shared with `native`, not copied.
-Changing a snapshot's grouping arrays does
-not change the raw lists.
-Subsequent reads reflect the current raw lists.
+Each access builds a fresh snapshot of the current `native` lists, including in
+observer callbacks. Read it once for multiple lookups. Grouping dictionaries and
+arrays are new, but pictures, binary data and other objects are shared with
+`native`. Changing grouping arrays does not change the raw lists.
 
 `ITypedNativeTags`, `ITypedNativeTagDict`, `INativeAudioMetadata` and
 [`IAudioMetadata`](#iaudiometadata-interface) accept custom type maps.
-Native values are not converted or validated by this view.
-Adding the required `nativeTyped` property means manually
-constructed metadata objects and mocks must provide it as well.
+The view does not convert or validate values. Manually constructed metadata and
+mocks must also provide the required `nativeTyped` property.
 
 ##### `metadata.format`
 
-A `?` marks an optional property.
-
-Audio format information.
-Defined in the TypeScript `IFormat` interface:
+Audio properties from `IFormat`; `?` marks optional fields:
 - `format.container?: string` Audio encoding format. e.g.: 'flac'
-- `format.codec?` Name of the codec (algorithm used for the audio compression)
+- `format.codec?` Codec name
 - `format.codecProfile?: string` Codec profile / settings
 - `format.tagTypes?: TagType[]`  List of tagging formats found in parsed audio file
 - `format.duration?: number` Duration in seconds (existing audio/container summary; complete presentation duration for video-only files)
@@ -762,62 +639,23 @@ Defined in the TypeScript `IFormat` interface:
 - `format.overallBitrate?: number` Average bitrate of the entire file in bits per second, including container overhead; requires a known file size and presentation duration
 - `format.sampleRate?: number` Sampling rate in Samples per second (S/s)
 - `format.bitsPerSample?: number` Audio bit depth
-- `format.lossless?: boolean` True if lossless,  false for lossy encoding
+- `format.lossless?: boolean` `true` for lossless, `false` for lossy encoding
 - `format.numberOfChannels?: number` Number of audio channels
 - `format.creationTime?: Date` Track creation time
 - `format.modificationTime?: Date` Track modification / tag update time
 - `format.trackGain?: number` Track gain in dB
 - `format.albumGain?: number` Album gain in dB
-- [`format.chapters?: IChapter[]`](#metadataformatchapters) Chapter titles and timestamps, when available
+- [`format.chapters?: IChapter[]`](#metadataformatchapters) Deprecated alias for `common.chapters`
 
 ##### `metadata.format.chapters`
 
-Chapters use the `IChapter` interface.
-For MP4 QuickTime and Nero chapter lists,
-set [`includeChapters: true`](#ioptions-interface) when parsing.
-Each chapter has a `title` (which can be empty), a `start` timestamp, and an optional `end` timestamp.
-
-Use the chapter's own `timeScale` to convert both timestamps to seconds.
-When
-`timeScale` is omitted, its default is **1**: timestamps are already in seconds.
-Do not assume that every chapter uses milliseconds or the audio sample rate.
-A QuickTime chapter track with a missing or zero timescale is rejected; an
-available Nero chapter list is used instead.
-
-| Chapter source | Timestamp units | `timeScale` |
-| --- | --- | --- |
-| ID3v2 CHAP | Seconds | Omitted (equivalent to `1`) |
-| MP4 QuickTime chapter track | Chapter track time units | Chapter track's timescale |
-| MP4 Nero `chpl` | 100-nanosecond units | `10000000` |
-
-```js
-import { parseFile } from '@waglo-private/music-metadata';
-
-const { format } = await parseFile('audiobook.m4b', { includeChapters: true });
-const chapters = (format.chapters ?? []).map(chapter => {
-  const timeScale = chapter.timeScale ?? 1;
-  return {
-    title: chapter.title,
-    startSeconds: chapter.start / timeScale,
-    endSeconds: chapter.end === undefined ? undefined : chapter.end / timeScale
-  };
-});
-```
-
-An omitted `end` means the parser did not provide an end timestamp.
-Applications
-that need chapter ends must choose how to derive missing values.
-`sampleOffset`,
-when present, is a separate audio sample position; it is not the timestamp scale.
-For editing chapters, see [MP4 chapters](#mp4-chapters).
+Retained for compatibility with existing readers. Use [`metadata.common.chapters`](#metadatacommonchapters) to read or edit chapter metadata.
 
 ##### `metadata.format.trackInfo`
 
-`metadata.format.trackInfo` provides the same track abstraction for single-stream audio files and
-multi-track containers (MPEG-4, Matroska, ASF, and Ogg).
-Tracks can carry audio, video, subtitles, or
-metadata.
-Import `TrackType` from `@waglo-private/music-metadata` to select tracks without knowing the container:
+An array of [trackInfo](#trackinfo) objects for single-stream files and multi-track
+containers (MPEG-4, Matroska, ASF, AVI and Ogg), empty when no track information is
+available. Use `TrackType` to select audio, video, subtitle or metadata tracks:
 
 ```js
 import { parseFile, TrackType } from '@waglo-private/music-metadata';
@@ -832,32 +670,22 @@ for (const track of videoTracks) {
 console.log(format.containerDuration, format.overallBitrate);
 ```
 
-Each entry describes one track, with its codec, language, duration, bitrate and
-available audio or video properties.
-Choose tracks by type, language and selection
-flags; their order does not indicate a preferred track.
-
-Track properties describe the individual stream, and fields may be absent when
-information is unavailable.
-Set [`duration: true`](#ioptions-interface) when you need timing information;
-this can require reading beyond the initial metadata.
-
-Use `format.containerDuration` and `format.overallBitrate` for the complete file's
-duration and average bitrate.
-
-`metadata.format.trackInfo` is an array of [trackInfo](#trackinfo) objects, empty when no track information is available.
+Track fields may be absent. Select by type, language and flags, not array order.
+Set [`duration: true`](#ioptions-interface) to allow extra scanning for timing
+information. For whole-file duration and average bitrate, use
+`format.containerDuration` and `format.overallBitrate`.
 
 ###### trackInfo
 
-Individual track information.
-Defined in the TypeScript `ITrackInfo` interface:
+Per-track properties from `ITrackInfo`:
 - `trackInfo.id?: number` Container track ID/number, or Ogg stream serial number; only meaningful within the file
 - `trackInfo.type?: TrackType` Track type (`audio`, `video`, `subtitle`, `metadata`, or other known types)
 - `trackInfo.codecId?: string` Container-specific codec identifier, such as `mp4a`, `A_AAC`, or ASF audio format tag `0x0161`
 - `trackInfo.codecName?: string` Codec name
 - `trackInfo.codecProfile?: string` Codec profile
 - `trackInfo.duration?: number` Track duration in seconds
-- `trackInfo.bitrate?: number` Encoded track bitrate in bits per second
+- `trackInfo.bitrate?: number` Encoded track bitrate in bits per second. For an Ogg Opus track, this
+  includes the Ogg page framing of the stream (page headers and lacing tables)
 - `trackInfo.lossless?: boolean` Whether the track uses lossless compression
 - `trackInfo.codecSettings?: string` Codec settings
 - `trackInfo.flagEnabled?: boolean` Whether the track is enabled; Matroska defaults to `true`, MPEG-4 uses the track header flag
@@ -887,6 +715,7 @@ Defined in the TypeScript `ITrackInfo` interface:
 - `trackInfo.video.pixelHeight?: number`
 - `trackInfo.video.displayWidth?: number`
 - `trackInfo.video.displayHeight?: number`
+- `trackInfo.video.rotation?: number` Degrees, clockwise, by which the picture is to be rotated for display; MP4 only
 - `trackInfo.video.displayUnit?: number`
 - `trackInfo.video.aspectRatioType?: number`
 - `trackInfo.video.colourSpace?: Uint8Array`
@@ -894,31 +723,32 @@ Defined in the TypeScript `ITrackInfo` interface:
 
 ##### `metadata.common`
 
-[Common tag documentation](doc/common_metadata.md) is automatically generated.
+See the [tag mapping](https://borewit.github.io/music-metadata/doc/mapping/) for the common tags and the native tags they are read from, and [Common Metadata](doc/common_metadata.md) for chapters, custom tags and links.
 
-Artist display credits (`artist`, `albumArtist`) and individual-name lists (`artists`, `albumArtists`) are independent when writing.
-Setting or removing a list does not replace a separately stored display credit, and editing a display credit does not erase a stored list.
-The writers use Picard-compatible `ARTISTS` and `ALBUMARTISTS` fields (ID3 TXXX frames, MP4 iTunes freeform atoms, Vorbis/APEv2 tags and ASF `WM/` attributes).
-Legacy list aliases remain readable and are replaced when their common list is explicitly edited.
-If a file contains only a list, the reader derives a display credit from its names.
-A list clear removes the explicit list fields and their aliases.
-Legacy repeated display values can still supply a list on read.
-To remove that fallback while keeping a credit, write a single display credit in the same patch as the list clear.
+Artist credits (`artist`, `albumArtist`) and name lists (`artists`, `albumArtists`)
+are independent when writing: editing one does not change the other. ID3 holds a
+list in `TPE1` or `TPE2`, or in a Picard-compatible TXXX frame when the credit is not
+the first name of the list. The other writers use Picard-compatible `ARTISTS` and
+`ALBUMARTISTS` fields in MP4 iTunes freeform atoms, Vorbis/APEv2 tags and ASF `WM/`
+attributes. Legacy list aliases are readable and replaced when the list is edited.
 
-The common result also provides normalized artist accessors:
+If only a list is stored, the reader derives a display credit from it. Clearing a
+list removes its fields and aliases, but repeated legacy display values can still
+produce a list on read. To prevent that fallback while keeping the credit, write
+a single display credit in the same patch.
+
+Artist accessors provide fallbacks without changing the fields:
 
 - `common.getArtist(): string | undefined` returns `common.artist` when present,
-  otherwise joins `common.artists` as `"A & B"` or `"A, B & C"`.
+  otherwise joins `common.artists` as `"A, B"`.
+  Repeated artist fields, such as two Vorbis `ARTIST` fields, are joined the same way.
 - `common.getArtists(): string[] | undefined` returns `common.artists` when present,
   otherwise returns `[common.artist]`.
   A credit such as `"A feat. B"` is not split.
 
-Both return `undefined` when there is no corresponding value or fallback (an empty
-artist list produces no display credit).
-They read the current fields without
-changing them, so a single credit still leaves `common.artists` undefined.
-The methods are non-enumerable: spreading or JSON-serializing `common` copies only
-its tag fields, not the accessors.
+Both return `undefined` when no value or fallback exists; an empty list produces
+no display credit. A single credit leaves `common.artists` undefined. The methods
+are non-enumerable, so spreading or JSON-serializing `common` includes only tag fields.
 
 ```ts
 const metadata = await parseFile('audio.mp3');
@@ -926,22 +756,98 @@ const credit = metadata.common.getArtist();
 const artists = metadata.common.getArtists();
 ```
 
+Copies of `common` lose these methods, for example after `postMessage`, Electron IPC or from a JSON cache.
+Use the `getArtist(common)` and `getArtists(common)` functions there:
+
+```ts
+import { getArtist, getArtists } from '@waglo-private/music-metadata';
+
+const common = JSON.parse(cachedCommon);
+const credit = getArtist(common);
+const artists = getArtists(common);
+```
+
+
+##### `metadata.common.chapters`
+
+For MP4 QuickTime and Nero lists, set [`includeChapters: true`](#ioptions-interface).
+See the [chapter API reference](doc/common_metadata.md#chapters) for fields, timestamp units and fallback rules.
+
+```js
+import { parseFile } from '@waglo-private/music-metadata';
+
+const { common } = await parseFile('audiobook.m4b', { includeChapters: true });
+const chapters = (common.chapters ?? []).map(chapter => {
+  const timeScale = chapter.timeScale ?? 1;
+  return {
+    title: chapter.title,
+    startSeconds: chapter.start / timeScale,
+    endSeconds: chapter.end === undefined ? undefined : chapter.end / timeScale
+  };
+});
+```
+
+For writing chapters, see [MP4 chapters](#mp4-chapters), [ID3v2 chapters](#id3v2-chapters) and [Vorbis comment chapters](#vorbis-comment-chapters).
+
+##### `metadata.common.customTags`
+
+Text tags which a user or an application defined, and which map to no other common tag, as a list of `{ name, value }`.
+They are read from, and written to, the user defined text frames (`TXXX`) of ID3v2:
+
+```js
+await updateFile('track.mp3', {
+  customTags: [{ name: 'Source', value: 'WEB' }]
+});
+```
+
+The list replaces the custom tags of the file; `null` or `[]` removes them, and without `customTags` they stay as they are.
+With `replaceId3: true` the new tag holds only what is written to it: without `customTags` the custom tags are removed.
+`MediaFile.save()` writes the custom tags it loaded, so these are kept.
+A name which occurs more than once gives a tag with multiple values.
+Other formats reject an update with `customTags`.
+
+##### `metadata.common.urls`
+
+Links to web pages, as a list of `{ type, url, description }`.
+They are read from, and written to, the URL link frames of ID3v2:
+
+| `type`         | ID3v2 frame | Link                                   |
+|----------------|-------------|----------------------------------------|
+| `commercial`   | `WCOM`      | Commercial information                 |
+| `audioFile`    | `WOAF`      | Official web page of the audio file    |
+| `audioSource`  | `WOAS`      | Official web page of the audio source  |
+| `radioStation` | `WORS`      | Official web page of the radio station |
+| `payment`      | `WPAY`      | Payment                                |
+| `publisher`    | `WPUB`      | Official web page of the publisher     |
+| `user`         | `WXXX`      | Link with a `description`              |
+
+```js
+await updateFile('track.mp3', {
+  urls: [{ type: 'user', url: 'https://example.org/', description: 'Homepage' }]
+});
+```
+
+The official web page of the artist, the license and the podcast feed are `website`, `license` and `podcastUrl`.
+The list replaces the links of the file; `null` or `[]` removes them, and without `urls` they stay as they are.
+With `replaceId3: true` the new tag holds only what is written to it: without `urls` the links are removed.
+`MediaFile.save()` writes the links it loaded, so these are kept.
+A URL holds Latin-1 characters only.
+ID3v2 holds one link of the types `audioFile`, `audioSource`, `radioStation`, `payment` and `publisher`, and one link of type `user` per description.
+Other formats reject an update with `urls`.
 
 #### Examples
 
-Some streamed formats require the file size to determine duration.
-Pass it in bytes
-to [`parseStream`](#parsestream-function), along with the
-[`duration`](#ioptions-interface) parsing option:
+For streamed formats that need file size to calculate duration, pass the size in
+bytes to [`parseStream`](#parsestream-function) with [`duration: true`](#ioptions-interface):
 ```js
 import { parseStream } from '@waglo-private/music-metadata';
 import { inspect } from 'util';
 
 (async () => {
-    const metadata = await parseStream(someReadStream, {mimeType: 'audio/mpeg', size: 26838}, {duration: true});
-    console.log(inspect(metadata, {showHidden: false, depth: null}));
-    someReadStream.close();
-  }
+          const metadata = await parseStream(someReadStream, {mimeType: 'audio/mpeg', size: 26838}, {duration: true});
+          console.log(inspect(metadata, {showHidden: false, depth: null}));
+          someReadStream.close();
+        }
 )();
 ```
 
@@ -950,26 +856,11 @@ import { inspect } from 'util';
 `metadata.common.picture` contains embedded pictures, when present:
 
 ```ts
-/**
- * Attached picture, typically used for cover art
- */
 export interface IPicture {
-  /**
-   * Image mime type
-   */
-  format: string;
-  /**
-   * Image data
-   */
-  data: Uint8Array;
-  /**
-   * Optional description
-   */
+  format: string; // Image MIME type
+  data: Uint8Array; // Image bytes
   description?: string;
-  /**
-   * Picture type
-   */
-  type?: string;
+  type?: string; // Picture type, e.g. front cover
 }
 ```
 
@@ -987,93 +878,89 @@ For the internal design and dependencies, see the [architecture guide](doc/archi
 
 ### Writing metadata
 
-Import the write API from `@waglo-private/music-metadata` to edit FLAC, Ogg Vorbis/Opus,
-MP3, ADTS AAC, WAV, WMA/ASF, MP4/M4A/M4B, Monkey’s Audio, WavPack and Musepack metadata without re-encoding audio.
+Write tags without re-encoding audio in FLAC, Ogg (Vorbis, Opus, Speex, FLAC), MP3,
+ADTS AAC, WAV, AIFF/AIFF-C, WMA/ASF, MP4/M4A/M4B, Monkey’s Audio, WavPack and Musepack files.
+
+#### Writing, the fork's additions
+
+- AIFF and AIFF-C: the `ID3 ` (or `id3 `) chunk is written as in WAV; a FORM size too small,
+  its last chunk ending the file, is read and written.
+- With `id3Version: 3`, an ID3v2.2 tag is upgraded to ID3v2.3 in place, each frame under its
+  ID3v2.3 name (`PIC` becomes `APIC`); a frame without an ID3v2.3 counterpart is refused.
+- Tag-level unsynchronisation of an ID3v2.2 or ID3v2.3 tag is undone, and the tag written back
+  without it; an ID3v2.4 frame unsynchronised by the tag's flag alone is undone too.
+- An empty ID3 frame (size 0, which ID3 forbids) is dropped instead of refusing the file.
+- A `CAT#` frame, which some taggers write, becomes `TXXX:CATALOGNUMBER`; beside another
+  catalog number it is refused.
+- `acceptMissingEos: true`: an Ogg Vorbis or Opus stream whose last page lacks the
+  end-of-stream flag, ending on a complete packet, is written, its pages copied as they are.
+- An ASF Index Object after the data is kept when WMA tags are updated.
+- Writing the same artists twice gives the same bytes (upstream moved `TXXX:ARTISTS` to the end).
+
+#### Update existing metadata
+
+Use [`parseFile`](#parsefile-function) to read the existing tags, edit
+`metadata.common`, and pass it back to `updateFile`. This lets an application
+save its edited metadata without tracking which fields changed. The writer
+applies the supplied writable fields, which can normalize their native tags.
+
+Passing the whole `metadata.common` object also submits `common.chapters`, even when they are unchanged. Writers other than MP4, ID3v2, FLAC and Ogg reject an update containing chapters. For unrelated edits, use a targeted patch that omits `chapters` (for example, `{ title: 'New title' }`) or `MediaFile.save()`, which preserves unchanged loaded chapters.
 
 ```js
-import { updateFile, updateBuffer } from '@waglo-private/music-metadata';
+import { parseFile, updateFile } from '@waglo-private/music-metadata';
+
+const metadata = await parseFile('track.flac');
+console.log(metadata.common);
+metadata.common.title = 'New title';
+
+await updateFile('track.flac', metadata.common, { backup: true });
+```
+
+Deleting `metadata.common.title` omits `title` from the patch, so `updateFile`
+preserves the existing title tag. To remove it, call
+`await updateFile('track.flac', { title: null })`.
+
+For targeted edits, pass only the fields you want to change. If a patch
+includes both `date` and `year`, `date` takes precedence. To set the year to
+2021, pass `{ year: 2021 }` or update `date` to reflect the new year.
+
+```js
+import { updateFile } from '@waglo-private/music-metadata';
 
 await updateFile('track.flac', {
   title: 'New title',
   artists: ['Artist A'],
-  trackNumber: 4,
-  trackTotal: 12
+  genres: null // Remove the genres
 }, { backup: true });
-
-const updated = await updateBuffer(originalBytes, { album: 'New album' });
 ```
 
-Omitted fields are preserved; `null` removes a field.
-For MP3 and ADTS AAC,
-`null` removes only the ID3v2 field; a trailing ID3v1 tag remains unchanged unless
-`replaceId3: true` is enabled.
-File updates use atomic
-replacement by default.
-Options include `backup`, `dryRun` and `atomic`.
-When the planned output is byte-identical, the writer leaves the file and any existing backup untouched.
-Both a write and a dry run then return `bytesWritten: 0` and `atomic: false`.
-`updateBuffer` returns a new `Uint8Array` without modifying its input; the browser
-entry point also accepts a `Blob`.
-`updateFile` is available only in Node.js.
-Conditional root exports select the
-appropriate implementation; named imports allow bundlers to remove unused reading
-or writing code.
-To read the updated metadata, use the [reading API](#reading-metadata).
+Use [common field names](https://borewit.github.io/music-metadata/doc/mapping/) such as `title`, `artists` and
+`album`. Supplied fields are added or updated, omitted fields are preserved, and
+`null` removes a field.
 
-MP3, ADTS AAC, WAV and AIFF write ID3v2.4. An existing ID3v2.3 tag is updated in place as ID3v2.3
-(Latin-1 or UTF-16 text, several values joined with `/`; a date is written as `TYER`, `TDAT` and `TIME`, an original date as `TORY`; other frames that only exist in ID3v2.4, such as `TDRL`, are refused).
-Replacing ID3v2.2, or converting ID3v2.3 to ID3v2.4, requires `replaceId3: true`.
-For raw `.aac` files, writing supports ADTS MPEG-2/MPEG-4 streams, not ADIF or
-LOAS/LATM.
-The writer validates the first ADTS frame header and copies the audio
-unchanged; it does not decode frames or validate audio CRCs.
-`WriteResult.format`
-is `'aac'` for ADTS AAC, including files with a leading ID3 tag.
-`replaceId3: true` discards unspecified ID3v2 fields and, for MP3/ADTS AAC,
-removes a trailing ID3v1 tag; other trailing metadata is preserved unchanged.
-MP4 writing supports non-fragmented, self-contained files with iTunes metadata.
-Common-field writing includes AcoustID/MusicIP identifiers and fingerprints, MusicBrainz TRM IDs, DJ mixers, TV/podcast metadata and structured ReplayGain min/max and undo values.
-TV season and episode numbers must be non-negative safe integers; podcast flags must be booleans.
-Monkey’s Audio 3.98+ (`.ape`), WavPack (`.wv`) and Musepack SV7/SV8 (`.mpc`)
-write APEv2 tail tags, supporting [common fields](doc/common_metadata.md), native fields and front/back cover
-art.
-Existing trailing ID3v1 tags are preserved.
-APEv1 and files with leading ID3
-tags are not supported for writing.
+#### Native fields
 
-Consumers migrating from `music-metadata-editor` should import the write functions
-and types from `@waglo-private/music-metadata`.
-
-#### Editing a local file with MediaFile (Node.js)
-
-`MediaFile.open(path, readOptions?)` reads a file with the same options as `parseFile`.
-Edit `file.metadata.common`, then call `file.save(writeOptions?)` to apply the current common tags
-to the same path.
-It accepts the same options and returns the same `WriteResult` as `updateFile`.
-
-For example, to edit the title of an ID3v2.3 MP3 and write its common tags back as ID3v2.4:
+For format-specific fields, inspect `metadata.native` and use the tag's native
+name. For example, update a FLAC Vorbis comment:
 
 ```js
-import { MediaFile } from '@waglo-private/music-metadata';
+console.log(metadata.native.vorbis);
 
-const file = await MediaFile.open('track.mp3');
-file.metadata.common.title = 'New title';
-await file.save({ replaceId3: true });
+await updateFile('track.flac', {
+  native: { MY_FIELD: 'New value' }
+});
 ```
 
-Replacement preserves the audio payload and discards old ID3 frames without a writable common equivalent.
-To apply tags from another source, assign its parsed `common` object to `file.metadata.common` before saving.
-The native tags and format information describe the original read.
-Reopen the file to inspect the saved tags.
+The `native` patch is a dictionary of tag names and values, not the reader's
+format-grouped `metadata.native` object. See
+[`TagPatch.native`](lib/write/core/types.ts) for format-specific keys and values.
 
-#### WMA / ASF
-
-WMA writing supports complete, unencrypted, audio-only ASF files and returns
-`WriteResult.format: 'asf'`.
-Common fields use the same ASF names as the reader;
-unsupported fields are rejected.
+WMA/ASF uses attribute names and supports
+[typed values](lib/write/core/types.ts), for example:
 
 ```js
+import { updateFile } from '@waglo-private/music-metadata';
+
 await updateFile('track.wma', {
   title: '作品 🎵',
   native: {
@@ -1084,45 +971,228 @@ await updateFile('track.wma', {
 });
 ```
 
-Native values can be strings, `Uint8Array` for binary data, or typed
-`{ type, value }` objects (`unicode`, `binary`, `bool`, `word`, `dword`,
-`qword`, `guid`).
-Optional `language` and `stream` select the ASF language
-index and audio stream.
-Use `{ padding: n }` to set header padding; an empty
-patch leaves the file byte-identical unless padding is specified.
+#### Add metadata
+
+To add new metadata to an existing, untagged audio file, use the same API:
+
+```js
+await updateFile('untagged.flac', {
+  title: 'First track',
+  artists: ['Artist A'],
+  album: 'New album',
+  trackNumber: 1,
+  trackTotal: 12
+});
+```
+
+#### Update a buffer
+
+`updateFile` is Node.js-only and replaces the file atomically by default.
+For bytes in Node.js or browsers, `updateBuffer` returns a new `Uint8Array`
+without changing the input; it also accepts a `Blob`:
+
+```js
+import { updateBuffer } from '@waglo-private/music-metadata';
+
+const updatedBytes = await updateBuffer(originalBytes, { album: 'New album' });
+```
+
+#### API and options
+
+`updateFile(path, patch, options?)` updates a local file in Node.js and returns a
+`WriteResult` with `format`, `bytesWritten`, `paddingBytes` and `atomic`.
+`updateBuffer(bytes, patch, options?)` returns a new `Uint8Array`; it also accepts
+a `Blob`. The input is unchanged. Root exports select the
+implementation for your environment, and named imports allow tree-shaking.
+
+To load `music-metadata` on demand without including unused functions in the
+bundle, such as those for writing tags, re-export the functions you use from a
+module of your own:
+
+```js
+// metadata.js
+export { parseBlob, parseWebStream } from '@waglo-private/music-metadata';
+```
+
+```js
+const { parseBlob } = await import('./metadata.js');
+```
+
+Omitted or `undefined` fields are preserved; `null` removes a field. Common fields
+use the [reader's field names](https://borewit.github.io/music-metadata/doc/mapping/). Writable fields include
+AcoustID/MusicIP identifiers and fingerprints, MusicBrainz TRM IDs, DJ mixers,
+TV/podcast metadata, and ReplayGain min/max and undo values. TV season and episode
+numbers must be non-negative safe integers; podcast flags must be booleans.
+
+File writes use atomic replacement by default. Set `backup: true` to keep a
+backup, `dryRun: true` to report the planned byte count without writing, or
+`atomic: false` to overwrite the file in place. A file with more than one hard
+link is always overwritten, so its other links keep the same content, and
+`atomic` is `false` in the result. Byte-identical updates leave the
+file and any backup untouched, returning `bytesWritten: 0` and `atomic: false`,
+including for dry runs.
+
+`padding` sets metadata padding in bytes. Where supported, the default target
+is 8192 bytes. On edits, the ID3v2 and ASF writers can retain more padding to
+preserve the existing tag or header size. Pass `padding: 0` to remove padding.
+Ogg, MP4 and APEv2 writers reject this option. For ASF, it adds header padding;
+an empty patch leaves the bytes unchanged unless padding is specified.
+
+If migrating from `music-metadata-editor`, import the write functions and types
+from `music-metadata` instead.
+
+#### Read, edit and save with MediaFile
+
+`MediaFile` is a Node.js wrapper around `parseFile` and `updateFile`.
+`MediaFile.open(path, readOptions?)` reads the file; edit `file.metadata.common`
+and call `file.save(writeOptions?)` to save to the same path. Saving uses
+`updateFile`'s options and `WriteResult`.
+
+To edit an ID3v2.3 MP3 and save its common tags as ID3v2.4:
+
+```js
+import { MediaFile } from '@waglo-private/music-metadata';
+
+const file = await MediaFile.open('track.mp3');
+file.metadata.common.title = 'New title';
+await file.save({ replaceId3: true });
+```
+
+Replacement preserves audio. To copy tags from another source, assign its parsed `common`
+object to `file.metadata.common` before saving. Native tags and format properties
+still describe the original file; reopen it to inspect saved tags.
+
+#### Format limits
+
+Ogg writing supports a single Vorbis, Opus, Speex or FLAC stream only; chained and multiplexed
+streams are unsupported.
+
+MP3, ADTS AAC and WAV write [ID3v2.4](https://borewit.github.io/music-metadata/doc/mapping/?formats=ID3v2.4). Existing ID3v2.2/2.3 tags require
+`replaceId3: true`, which discards unspecified common fields and removes trailing
+ID3v1 tags from MP3/ADTS AAC; other trailing metadata is preserved.
+Frames which hold no common field, such as application data (`GEOB`, `PRIV`), are carried over to the new tag;
+the `replaceId3` option of `WriteOptions` documents which frames are not. Without this
+option, `null` only removes the ID3v2 field, so a value may remain in ID3v1.
+Leading ID3v2 tags which follow each other are written as one tag. Bytes between
+the tag and the first audio frame are kept as they are.
+Text is written in UTF-8, or in UTF-16 with `id3TextEncoding: 'utf-16'`, which is more compact for scripts such as Chinese and is read by players which do not read UTF-8.
+
+With `id3Version: 3` an ID3v2.3 tag is written instead, for players which do not read ID3v2.4:
+
+```js
+await updateFile('song.mp3', { title: 'Title', artists: ['AC/DC', 'B'] }, {
+  id3Version: 3,
+  id3v23Separator: '; ',
+  replaceId3: true
+});
+```
+
+ID3v2.3 text is always written in UTF-16. `id3v23Separator` separates several artists, composers and the like,
+which cannot be written without it; use the same separator to read the file. ID3v1 tags are never written.
+
+A trailing APEv2 tag of an MP3 or ADTS AAC file takes precedence over ID3v2 when
+the file is read. The items of the fields which are written are removed from it;
+its other items, such as ReplayGain, are kept. A read-only APEv2 tag rejects such an update.
+
+Raw `.aac` writing supports ADTS MPEG-2/MPEG-4, not ADIF or LOAS/LATM. It validates
+the first ADTS header without decoding frames or checking audio CRCs. The result
+has `format: 'aac'`, including for files with leading ID3 tags.
+
+WAV files keep their [RIFF INFO](https://borewit.github.io/music-metadata/doc/mapping/?formats=exif) list, which is read next to the ID3 chunk. The INFO
+fields of the fields which are written are removed from it, so a removed field
+does not come back with its INFO value.
+
+MP4 writing requires self-contained files and uses [iTunes metadata](https://borewit.github.io/music-metadata/doc/mapping/?formats=iTunes). Fragmented
+files are supported, with these limits:
+
+- A file with a segment index (`sidx`) preceding the movie (`moov`) is rejected,
+  whatever is written.
+- Chapters cannot be written.
+- Chapters held by a chapter track cannot be removed. Removing a chapter list
+  (`chpl`) is supported.
+- An edit which changes the size of the movie moves the fragments following it.
+  It is rejected when a file offset held by a fragment or by the random access
+  index cannot be moved along, such as for a track fragment with samples on both
+  sides of the movie. An edit which keeps the size of the movie is not affected.
+
+Monkey’s Audio 3.98+ (`.ape`), WavPack (`.wv`) and Musepack SV7/SV8 (`.mpc`) write
+APEv2 tail tags with [common fields](https://borewit.github.io/music-metadata/doc/mapping/?formats=APEv2), native fields and front/back cover art.
+Trailing ID3v1 tags are preserved. APEv1 and files with leading ID3 tags are not
+supported for writing.
+
+WMA writing supports complete, unencrypted, audio-only ASF files and returns
+`format: 'asf'`. Common fields use the reader's [ASF mappings](https://borewit.github.io/music-metadata/doc/mapping/?formats=asf); unsupported fields
+are rejected.
 
 #### MP4 chapters
 
-Use `chapters` to replace MP4/M4A/M4B chapters with a Nero `chpl` list:
+Chapters are common metadata, alongside titles, lyrics and artwork. Write `common.chapters` to an MP4/M4A/M4B audio file and select the on-disk chapter representation with `mp4ChapterFormat`:
+
+| `mp4ChapterFormat` | Chapter representation |
+| --- | --- |
+| `'nero'` (default) | Nero `chpl` chapter list |
+| `'quicktime'` | Referenced QuickTime text track |
+
+Both formats use the same `common.chapters` values; there is no separate native chapter model to construct.
+
+The whole-object example below explicitly writes chapters to MP4/M4A/M4B. For unrelated edits, omit `chapters` from the `updateFile` patch or use `MediaFile.save()` to preserve unchanged chapters. See [ID3v2 chapters](#id3v2-chapters) for MP3, ADTS AAC and WAV, and [Vorbis comment chapters](#vorbis-comment-chapters) for FLAC and Ogg; chapter writes to other containers remain unsupported.
 
 ```js
-await updateFile('audiobook.m4b', {
+import { parseFile, updateFile } from '@waglo-private/music-metadata';
+
+const { common } = await parseFile('audiobook.m4b', { includeChapters: true });
+common.title = 'My audiobook';
+common.lyrics = [{ text: 'First line\nSecond line', contentType: 1, timeStampFormat: 2, syncText: [] }];
+common.chapters = [
+  { title: 'Opening', start: 0 },
+  { title: 'Chapter 1', start: 30 }
+];
+
+await updateFile('audiobook.m4b', common, { mp4ChapterFormat: 'quicktime' });
+// Use mp4ChapterFormat: 'nero' to write the same common metadata with Nero chapters.
+```
+
+The option selects the chapter encoding, not the audio codec or lyrics encoding. Lyrics still use `common.lyrics` and the file's supported lyrics representation. Writing does not re-encode audio. `updateBuffer` accepts the same common metadata and option in Node.js and browsers.
+
+With `MediaFile`, edit `file.metadata.common.chapters` and call `file.save({ mp4ChapterFormat: 'nero' })` or `file.save({ mp4ChapterFormat: 'quicktime' })`. A save without an explicit chapter-format option preserves unchanged chapters, so editing lyrics alone does not regenerate them. An explicit option writes the loaded or edited `common.chapters` in the selected representation. Chapters are only loaded when the file is opened with `includeChapters: true`, for example `MediaFile.open(path, { includeChapters: true })`; without it there are no chapters to convert and the existing ones are left as they are.
+
+Timestamps use each chapter's `timeScale`, defaulting to seconds. A Nero list holds up to 255 chapters and 255 UTF-8 bytes per title; QuickTime has no chapter limit and up to 65,535 bytes per title. Starts must increase and come before the movie duration. URLs and chapter pictures are unsupported. Omitted `chapters` preserves existing chapter metadata; `null` or `[]` removes it. For `updateFile` and `updateBuffer`, the format option alone does not write chapters: include `chapters` in the common metadata or patch.
+
+QuickTime supports delayed first chapters and a final chapter that ends before the movie. A Nero list stores no ends: an explicit end must match the next start, or the movie duration for the final chapter. To convert a final chapter which ends before the movie to Nero, omit its `end`, which extends it to the end of the movie; keep QuickTime to retain the shorter end. See the [chapter API reference](doc/common_metadata.md#chapters) for chapter fields.
+
+Replacing chapters can grow the file because old payload bytes remain in `mdat`. Tracks shared with another purpose cannot be removed by the writer. Native QuickTime Player compatibility remains unverified, and FFprobe can report a shorter final end for chapters with a delayed start.
+
+#### ID3v2 chapters
+
+MP3, ADTS AAC and WAV files store `common.chapters` as ID3v2 chapter frames:
+one table of contents (`CTOC`) and a `CHAP` frame for each chapter, in the order given.
+
+```js
+import { updateFile } from '@waglo-private/music-metadata';
+
+await updateFile('podcast.mp3', {
   chapters: [
-    { title: 'Opening', start: 0 },
-    { title: 'Chapter 1', start: 30 }
+    { title: 'Opening', start: 0, end: 30 },
+    { title: 'Interview', start: 30, end: 1800, url: { url: 'https://example.org', description: 'Guest' } }
   ]
 });
 ```
 
-Timestamps use each chapter's `timeScale`, defaulting to seconds when omitted.
-[Chapter arrays](#metadataformatchapters) returned by [`parseFile`](#parsefile-function)
-with [`includeChapters: true`](#ioptions-interface) can be passed directly only
-when they meet the Nero writer limits below, including the 255-chapter maximum.
-Omitted `chapters` preserves existing chapters; `null` or `[]` removes them.
-Lists support at most 255 chapters and 255 UTF-8 bytes per title.
-Starts
-must increase and precede the movie duration.
-Explicit ends must match the next
-start or the movie duration; chapter URLs and pictures are unsupported.
+A chapter is written with its `id`, title, start, end, URL and image; times are stored in milliseconds.
+A chapter without an `end` ends where the next one starts, and the last chapter requires one.
+At most 255 chapters are written. `null` or `[]` removes the chapters.
+Omitted `chapters` preserves the existing frames, unless `replaceId3` replaces the tag which holds them.
 
-Replacement/removal also retires referenced, dedicated QuickTime chapter tracks,
-but does not erase their payload bytes from `mdat`.
-Tracks shared with other
-purposes are rejected rather than deleted.
-The writer does not generate
-QuickTime chapter tracks, so Nero replacements may not display in QuickTime-only
-players.
+`MediaFile.save({ replaceId3: true })` keeps the chapters of an ID3v2.3 tag it replaces.
+
+#### Vorbis comment chapters
+
+FLAC and Ogg files, such as Opus, store `common.chapters` as [chapter comments](https://wiki.xiph.org/Chapter_Extension): `CHAPTER001`, `CHAPTER001NAME` and `CHAPTER001URL`.
+
+A chapter is written with its title, start and URL; times are stored in milliseconds.
+The comments hold no end: an `end` must match the start of the next chapter, and that of the last chapter is not stored.
+At most 1000 chapters are written, in the order of their start. Pictures and URL descriptions are unsupported.
+Omitted `chapters` preserves the existing comments; `null` or `[]` removes them.
 
 ## Frequently Asked Questions
 
@@ -1160,45 +1230,35 @@ Await each [`parseFile`](#parsefile-function) call before starting the next file
 or limit concurrency.
 Starting a parse for every file at once can exhaust memory or file handles.
 
-Sequential examples:
+Process files sequentially with [async/await](https://javascript.info/async-await):
 
-1.  Using recursion
+```js
+import { parseFile } from '@waglo-private/music-metadata';
 
-    ```js
-    import { parseFile } from '@waglo-private/music-metadata';
+async function parseFiles(audioFiles) {
+  for (const audioFile of audioFiles) {
+    const metadata = await parseFile(audioFile);
+    console.log(metadata);
+  }
+}
+```
 
-    function parseFiles(audioFiles) {
+For a local library scan, several concurrent calls can overlap file I/O. This example keeps up to four files open and delivers each result as it completes. Tune the worker count for your storage and the size of the embedded artwork.
 
-      const audioFile = audioFiles.shift();
+```js
+import { parseFile } from '@waglo-private/music-metadata';
 
-      if (audioFile) {
-        return parseFile(audioFile).then(metadata => {
-          // Do great things with the metadata
-          return parseFiles(audioFiles); // process rest of the files AFTER we are finished
-        })
-      }
+async function scanLibrary(audioFiles, onMetadata) {
+  const files = audioFiles.values();
+  async function worker() {
+    for (const file of files) {
+      const metadata = await parseFile(file, { duration: true });
+      await onMetadata(file, metadata);
     }
-
-    ```
-
-1. Use async/await
-
-   Use [async/await](https://javascript.info/async-await)
-
-   ```js
-   import { parseFile } from '@waglo-private/music-metadata';
-
-   // it is required to declare the function 'async' to allow the use of await
-   async function parseFiles(audioFiles) {
-
-       for (const audioFile of audioFiles) {
-
-           // await will ensure the metadata parsing is completed before we move on to the next file
-           const metadata = await parseFile(audioFile);
-           // Do great things with the metadata
-       }
-   }
-   ```
+  }
+  await Promise.all(Array.from({ length: 4 }, worker));
+}
+```
 
 ### Using music-metadata with TypeScript and module-resolution set to bundler.
 

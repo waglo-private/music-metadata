@@ -248,6 +248,39 @@ describe('APEv2 writing', () => {
     expect(await updateBuffer(cleared, { native: { Unknown: undefined } } as unknown as TagPatch)).toEqual(cleared);
   });
 
+  it('writes a comment with a descriptor as COMMENT <descriptor>, as the reader reads it', async () => {
+    const comments = [
+      { text: 'plain' },
+      { descriptor: 'Songs-DB_Tempo', text: 'fast' },
+      { descriptor: 'Songs-DB_Tempo', text: 'faster' },
+      { descriptor: 'Ünïcode', text: 'kept as a plain comment' },
+      { descriptor: 'ITUNPGAP', text: 'not the gapless flag' }
+    ];
+    const input = await updateBuffer(ape, { comments, native: { 'COMMENT iTunPGAP': '1' } });
+    const tag = layout(input);
+    expect(itemValue(tag.items.get('COMMENT')!).toString()).toBe(
+      'plain\0kept as a plain comment\0not the gapless flag'
+    );
+    expect(itemValue(tag.items.get('COMMENT ITUNPGAP')!).toString()).toBe('1');
+    expect(itemValue(tag.items.get('COMMENT SONGS-DB_TEMPO')!).toString()).toBe('fast\0faster');
+    expect((await parseBuffer(input)).common.comments).toEqual([
+      { text: 'plain' },
+      { text: 'kept as a plain comment' },
+      { text: 'not the gapless flag' },
+      { descriptor: 'Songs-DB_Tempo', text: 'fast' },
+      { descriptor: 'Songs-DB_Tempo', text: 'faster' }
+    ]);
+    // A comments patch replaces the described comments too
+    const replaced = await updateBuffer(input, { comments: [{ text: 'only' }] });
+    expect([...layout(replaced).items.keys()].filter(key => key.startsWith('COMMENT')).sort()).toEqual([
+      'COMMENT',
+      'COMMENT ITUNPGAP'
+    ]);
+    expect((await parseBuffer(replaced)).common.comments).toEqual([{ text: 'only' }]);
+    // The iTunes gapless flag is not a comment: it stays
+    expect(itemValue(layout(replaced).items.get('COMMENT ITUNPGAP')!).toString()).toBe('1');
+  });
+
   it('checks the final aggregate byte budget before encoding patched values', async () => {
     const max = 64 * 1024 * 1024;
     const audio = ape.subarray(0, layout(ape).start);
@@ -433,8 +466,64 @@ describe('APEv2 writing', () => {
     expect(removed).toEqual(new Uint8Array(Buffer.concat([ape.subarray(0, layout(ape).start), id3v1])));
   });
 
+  for (const [, fixture] of fixtures) {
+    it(`updates a 131-byte APEv2 tag, which ends like an ID3v1 tag, in ${fixture}`, async () => {
+      const source = await readFile(path.join(samplePath, fixture));
+      const audio = source.subarray(0, layout(source).start);
+      // Header (32), one item (8 + 'Artist' + NUL + 52) and footer (32): 'TAG' of the header's 'APETAGEX' is 128 bytes before the end.
+      const input = await updateBuffer(audio, { artist: 'x'.repeat(52) });
+      expect(input.length - audio.length).toBe(131);
+      expect(Buffer.from(input.subarray(-128, -125)).toString()).toBe('TAG');
+
+      const updated = await updateBuffer(input, { title: 'Title' });
+      expect(layout(updated).start).toBe(audio.length);
+      expect([...layout(updated).items.keys()].sort()).toEqual(['ARTIST', 'TITLE']);
+      const { common } = await parseBuffer(updated);
+      expect(common.title).toBe('Title');
+      expect(common.artist).toBe('x'.repeat(52));
+      expect(await updateBuffer(updated, { title: null, artist: null })).toEqual(new Uint8Array(audio));
+    });
+  }
+
+  it('updates a header-less APEv2 tag with an item value which reads as an ID3v1 marker', async () => {
+    const audio = ape.subarray(0, layout(ape).start);
+    const value = Buffer.from(`TAG${'x'.repeat(93)}`);
+    const item = Buffer.concat([Buffer.alloc(8), Buffer.from('Comment\0'), value]);
+    item.writeUInt32LE(value.length, 0);
+    const footer = Buffer.alloc(32);
+    footer.write('APETAGEX');
+    footer.writeUInt32LE(2000, 8);
+    footer.writeUInt32LE(item.length + footer.length, 12);
+    footer.writeUInt32LE(1, 16);
+    const input = Buffer.concat([audio, item, footer]);
+    expect(input.subarray(-128, -125).toString()).toBe('TAG');
+
+    const updated = await updateBuffer(input, { title: 'Title' });
+    expect(layout(updated).start).toBe(audio.length);
+    expect([...layout(updated).items.keys()].sort()).toEqual(['COMMENT', 'TITLE']);
+    expect((await parseBuffer(updated)).common.title).toBe('Title');
+  });
+
+  it('preserves a trailing ID3v1 tag which holds the APEv2 preamble where a footer would start', async () => {
+    const id3v1 = Buffer.alloc(128);
+    id3v1.write('TAGLegacy title');
+    id3v1.write('APETAGEX', 96);
+    const updated = await updateBuffer(Buffer.concat([ape, id3v1]), { title: 'APEv2 title' });
+    expect(updated.subarray(-128)).toEqual(new Uint8Array(id3v1));
+    expect(layout(updated).items.has('TITLE')).toBe(true);
+  });
+
   const invalidPatches: [string, TagPatch, typeof InvalidPatchError | typeof UnsupportedFeatureError][] = [
-    ['unmapped common field', { rating: [] }, UnsupportedFeatureError],
+    ['unmapped common field', { tvShow: 'Show' }, UnsupportedFeatureError],
+    ['rating with a non-ASCII source', { rating: [{ source: 'é', rating: 0.5 }] }, InvalidPatchError],
+    ['rating above 1', { rating: [{ rating: 2 }] }, InvalidPatchError],
+    ['rating which is not an array', { rating: { rating: 0.5 } } as unknown as TagPatch, InvalidPatchError],
+    ['rating entry which is not an object', { rating: [0.5] } as unknown as TagPatch, InvalidPatchError],
+    [
+      'rating source which is not a string',
+      { rating: [{ source: 1, rating: 0.5 }] } as unknown as TagPatch,
+      InvalidPatchError
+    ],
     ['reserved native key', { native: { ID3: 'bad' } }, InvalidPatchError],
     ['short native key', { native: { X: 'bad' } }, InvalidPatchError],
     ['non-ASCII native key', { native: { Éditeur: 'bad' } }, InvalidPatchError],
@@ -468,12 +557,18 @@ describe('APEv2 writing', () => {
     expect(ape).toEqual(original);
   });
 
-  it.each([{ padding: 0 }, { replaceId3: true }, { stripFlacId3: true }] satisfies WriteOptions[])(
+  it.each([{ padding: 0 }, { replaceId3: true }] satisfies WriteOptions[])(
     'rejects unsupported options %j',
     async options => {
       await expect(updateBuffer(ape, {}, options)).rejects.toThrow(UnsupportedFeatureError);
     }
   );
+
+  it('ignores an option for FLAC only', async () => {
+    expect(await updateBuffer(ape, { title: 'Title' }, { stripFlacId3: true })).toEqual(
+      await updateBuffer(ape, { title: 'Title' })
+    );
+  });
 
   it('rejects a leading ID3 tag rather than mixing separately writable tag systems', async () => {
     const id3 = Buffer.from('49443304000000000000', 'hex');

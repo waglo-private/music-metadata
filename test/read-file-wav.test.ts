@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fromBuffer, fromFile, fromStream } from 'strtok3';
 import { assert, expect } from 'vitest';
+import { Id3v2ContentError, Id3v2LimitError } from '../lib/id3v2/FrameParser.js';
 import type { IFormat, INativeTagDict } from '../lib/index.js';
 import * as mm from '../lib/index.js';
 import { Parsers } from './helpers/metadata-parsers.js';
@@ -25,7 +27,7 @@ describe('Parse RIFF/WAVE audio format', () => {
     });
   });
 
-  it('rejects an INFO value exceeding its LIST container before reading it', async () => {
+  it('warns about an INFO value exceeding its LIST container, without reading it', async () => {
     const file = Buffer.alloc(32);
     file.write('RIFF');
     file.writeUInt32LE(24, 4);
@@ -33,10 +35,162 @@ describe('Parse RIFF/WAVE audio format', () => {
     file.writeUInt32LE(12, 16);
     file.write('INFOINAM', 20);
     file.writeUInt32LE(0xffffffff, 28);
-    await expect(mm.parseBuffer(file, 'audio/wav')).rejects.toThrowError({
-      asymmetricMatch: (error: Error) =>
-        error instanceof mm.UnexpectedFileContentError &&
-        expect.stringContaining('RIFF INFO tag size exceeds remaining LIST data').asymmetricMatch(error.message)
+    const { native, quality } = await mm.parseBuffer(file, 'audio/wav');
+    assert.isUndefined(native.exif);
+    assert.deepEqual(quality.warnings, [{ message: 'RIFF INFO tag INAM size exceeds remaining LIST data' }]);
+  });
+
+  describe('64-bit sizes', () => {
+    const rf64 = path.join(wavSamples, 'rf64.wav');
+    // Offsets in the sample
+    const ds64 = { riffSize: 20, dataSize: 28, sampleCount: 36 };
+    const dataStart = 114;
+
+    function check({ format, quality }: mm.IAudioMetadata) {
+      assert.strictEqual(format.container, 'WAVE');
+      assert.strictEqual(format.codec, 'PCM');
+      assert.strictEqual(format.lossless, true);
+      assert.strictEqual(format.hasAudio, true);
+      assert.strictEqual(format.sampleRate, 8000);
+      assert.strictEqual(format.numberOfSamples, 8000);
+      assert.strictEqual(format.duration, 1);
+      assert.strictEqual(format.bitrate, 128000);
+      assert.deepEqual(quality.warnings, []);
+    }
+
+    it.each(Parsers)('reads RF64 with $description', async ({ parse }) => {
+      check(await parse(() => assert.fail('must not be skipped'), rf64, 'audio/wav'));
+    });
+
+    it.each(['RF64', 'BW64'])('detects %s by its content', async id => {
+      const file = fs.readFileSync(rf64);
+      file.write(id);
+      check(await mm.parseBuffer(file));
+    });
+
+    it('reads tags which follow the data', async () => {
+      const file = fs.readFileSync(rf64);
+      const tag = Buffer.from('LIST\x10\0\0\0INFOINAM\x04\0\0\0Name', 'latin1');
+      file.writeBigUInt64LE(BigInt(file.length + tag.length - 8), ds64.riffSize);
+      // Beyond the RIFF size
+      const { common, quality } = await mm.parseBuffer(Buffer.concat([file, tag, Buffer.from('junkjunk')]));
+      assert.strictEqual(common.title, 'Name');
+      assert.deepEqual(quality.warnings, []);
+    });
+
+    it('reads tags which follow an empty data chunk', async () => {
+      const tag = Buffer.from('LIST\x10\0\0\0INFOINAM\x04\0\0\0Name', 'latin1');
+      const file = Buffer.concat([fs.readFileSync(rf64).subarray(0, dataStart), tag]);
+      file.writeBigUInt64LE(BigInt(file.length - 8), ds64.riffSize);
+      file.writeBigUInt64LE(0n, ds64.dataSize);
+      const { common, format } = await mm.parseBuffer(file);
+      assert.strictEqual(common.title, 'Name');
+      assert.isUndefined(format.duration);
+    });
+
+    it('takes the size of other chunks from the table', async () => {
+      const file = fs.readFileSync(rf64);
+      const table = Buffer.from('\x01\0\0\0axml\x06\0\0\0\0\0\0\0', 'latin1');
+      const chunks = Buffer.from('axml\xff\xff\xff\xff<xml/>LIST\x10\0\0\0INFOINAM\x04\0\0\0Name', 'latin1');
+      // The sample has an empty table, of 4 bytes at offset 44
+      const data = Buffer.concat([file.subarray(0, 44), table, chunks, file.subarray(48)]);
+      data.writeUInt32LE(24 + table.length, 16);
+      data.writeBigUInt64LE(BigInt(data.length - 8), ds64.riffSize);
+      const { common, format } = await mm.parseBuffer(data);
+      assert.strictEqual(common.title, 'Name');
+      assert.strictEqual(format.duration, 1);
+    });
+
+    it('reads a ds64 chunk without a table', async () => {
+      const file = fs.readFileSync(rf64);
+      const data = Buffer.concat([file.subarray(0, 44), file.subarray(48)]);
+      data.writeUInt32LE(24, 16);
+      data.writeBigUInt64LE(BigInt(data.length - 8), ds64.riffSize);
+      check(await mm.parseBuffer(data));
+    });
+
+    it('warns about a chunk whose size is not in the table', async () => {
+      const file = Buffer.concat([fs.readFileSync(rf64), Buffer.from('axml\xff\xff\xff\xff<xml/>', 'latin1')]);
+      file.writeBigUInt64LE(BigInt(file.length - 8), ds64.riffSize);
+      const { format, quality } = await mm.parseBuffer(file);
+      assert.strictEqual(format.duration, 1);
+      assert.deepInclude(quality.warnings, { message: 'Data chunk size exceeds file size' });
+    });
+
+    it('takes the size of the data from ds64 when the size of the file is not set', async () => {
+      const file = fs.readFileSync(rf64);
+      const tag = Buffer.from('LIST\x10\0\0\0INFOINAM\x04\0\0\0Name', 'latin1');
+      file.writeBigUInt64LE(0n, ds64.riffSize);
+      const stream = Readable.from([Buffer.concat([file, tag])], { objectMode: false });
+      const { common, format } = await mm.parseStream(stream, 'audio/wav');
+      assert.strictEqual(format.duration, 1);
+      assert.strictEqual(common.title, 'Name');
+    });
+
+    it('skips a ds64 chunk of any size in a RIFF file', async () => {
+      const file = fs.readFileSync(path.join(wavSamples, 'pcm16-fact.wav'));
+      const { format } = await mm.parseBuffer(file);
+      const chunk = Buffer.from('ds64\x10\0\0\0'.padEnd(24, '\0'), 'latin1');
+      const data = Buffer.concat([file.subarray(0, 12), chunk, file.subarray(12)]);
+      data.writeUInt32LE(data.length - 8, 4);
+      const parsed = await mm.parseBuffer(data);
+      assert.strictEqual(parsed.format.duration, format.duration);
+      assert.deepEqual(parsed.quality.warnings, []);
+    });
+
+    it('ignores a ds64 chunk in a RIFF file', async () => {
+      const file = fs.readFileSync(rf64);
+      file.write('RIFF');
+      file.writeUInt32LE(file.length - 8, 4);
+      // Twice the size, which would be used if it were read
+      file.writeBigUInt64LE(BigInt(2 * (file.length - dataStart)), ds64.dataSize);
+      const { format, quality } = await mm.parseBuffer(file);
+      assert.strictEqual(format.duration, 1);
+      assert.deepInclude(quality.warnings, { message: 'Data chunk size exceeds file size' });
+    });
+
+    it('reads a size beyond 32 bits', async () => {
+      const file = fs.readFileSync(rf64).subarray(0, dataStart);
+      const dataSize = 16000 * 400_000;
+      file.writeBigUInt64LE(BigInt(dataSize + dataStart - 8), ds64.riffSize);
+      file.writeBigUInt64LE(BigInt(dataSize), ds64.dataSize);
+      const { format } = await mm.parseStream(Readable.from([file], { objectMode: false }), 'audio/wav');
+      assert.strictEqual(format.numberOfSamples, 3_200_000_000);
+      assert.strictEqual(format.duration, 400_000);
+    });
+
+    it('reads a file without the sizes, as written to a stream', async () => {
+      const file = fs.readFileSync(rf64);
+      file.fill(0, ds64.riffSize, ds64.sampleCount + 8);
+      const { format } = await mm.parseBuffer(file);
+      assert.strictEqual(format.duration, 1);
+    });
+
+    it('takes the number of samples of compressed audio from ds64', async () => {
+      const { format } = await mm.parseFile(path.join(wavSamples, 'rf64-adpcm.wav'));
+      assert.strictEqual(format.codec, 'ADPCM');
+      assert.strictEqual(format.numberOfSamples, 800);
+      assert.strictEqual(format.duration, 0.1);
+    });
+
+    it('rejects a ds64 chunk which is too short', async () => {
+      const file = fs.readFileSync(rf64);
+      file.writeUInt32LE(16, 16);
+      await expect(mm.parseBuffer(file)).rejects.toThrow('Invalid ds64 chunk size.');
+    });
+
+    it('rejects a ds64 chunk which exceeds the file', async () => {
+      const file = fs.readFileSync(rf64);
+      // With a size of the file of 32 bits
+      file.writeUInt32LE(file.length - 8, 4);
+      file.writeUInt32LE(file.length, 16);
+      await expect(mm.parseBuffer(file)).rejects.toThrow(/Chunk ds64 size \d+ exceeds remaining RIFF data/);
+    });
+
+    it('refuses to write RF64', async () => {
+      await expect(mm.updateBuffer(fs.readFileSync(rf64), { title: 'Title' })).rejects.toThrow(
+        'Only RIFF/WAVE containers are supported'
+      );
     });
   });
 
@@ -90,6 +244,48 @@ describe('Parse RIFF/WAVE audio format', () => {
     const metadata = await mm.parseFile(filePath);
     assert.deepEqual(metadata.format.container, 'WAVE', 'format.container');
     assert.deepEqual(metadata.format.codec, 'PCM', 'format.codec');
+    assert.strictEqual(metadata.common.recordingDate, '2017-01-16', 'common.recordingDate');
+    assert.isUndefined(metadata.common.date, 'common.date');
+  });
+
+  it.each<[string | null, string | undefined, string]>([
+    ['2016-12-31', '2016-12-31', '2016-12-31'],
+    // The chunk holds full dates only
+    ['2016', '2016', ''],
+    [null, undefined, '']
+  ])('should write recording date %j to a broadcast WAV', async (recordingDate, expected, origination) => {
+    const input = await fs.promises.readFile(path.join(samplePath, 'wav/issue_75.wav'));
+    const written = await mm.parseBuffer(await mm.updateBuffer(input, { recordingDate }));
+    assert.strictEqual(written.common.recordingDate, expected);
+    const exif = mm.orderTags(written.native.exif);
+    assert.deepEqual(exif['bext.originationDate'], [origination]);
+    assert.deepEqual(exif['bext.originationTime'], ['18:13:42']);
+    assert.deepEqual(
+      exif['bext.originator'],
+      mm.orderTags((await mm.parseBuffer(input)).native.exif)['bext.originator']
+    );
+  });
+
+  it.each([
+    'wav/issue_75.wav',
+    'flac/Lavf.flac',
+    'ogg/chapters.opus',
+    'mp4/aac-faststart.m4a',
+    'aac/adts-mpeg4-2.aac',
+    'ape/monkeysaudio-date.ape',
+    'asf/13 Thirty Dirty Birds.wma'
+  ])('should copy the recording date of a broadcast WAV to %s', async target => {
+    const { common } = await mm.parseFile(path.join(samplePath, 'wav/issue_75.wav'));
+    const output = await mm.updateBuffer(await fs.promises.readFile(path.join(samplePath, target)), common);
+    const copy = await mm.parseBuffer(output);
+    assert.strictEqual(copy.common.recordingDate, '2017-01-16');
+
+    // Other fields do not change it, and it can be removed
+    const edited = await mm.parseBuffer(await mm.updateBuffer(output, { date: '2020-02-03' }));
+    assert.strictEqual(edited.common.recordingDate, '2017-01-16');
+    assert.strictEqual(edited.common.date, '2020-02-03');
+    const removed = await mm.parseBuffer(await mm.updateBuffer(output, { recordingDate: null }));
+    assert.isUndefined(removed.common.recordingDate);
   });
 
   it('should map RIFF tags to common', async () => {
@@ -700,6 +896,240 @@ describe('Parse RIFF/WAVE audio format', () => {
           await tokenizer.close();
         }
       });
+
+      it(`skips zero padding at once and parses the chunk after it (${source})`, async () => {
+        // Zero padding reads as a run of empty chunks with a zero ID
+        const padding = Buffer.alloc(8 * 255);
+        const info = chunk('LIST', Buffer.concat([Buffer.from('INFO'), chunk('INAM', Buffer.from('After\0'))]));
+        const tokenizer = await tokenize(wave(chunk('data', Buffer.alloc(8)), padding, info));
+        let reads = 0;
+        for (const method of ['readBuffer', 'peekBuffer'] as const) {
+          const read = tokenizer[method].bind(tokenizer);
+          tokenizer[method] = async (buffer, options) => {
+            ++reads;
+            return read(buffer, options);
+          };
+        }
+        try {
+          const { common, format, quality } = await mm.parseFromTokenizer(tokenizer);
+          assert.strictEqual(format.numberOfSamples, 4);
+          assert.strictEqual(common.title, 'After');
+          assert.includeDeepMembers(quality.warnings, [
+            { message: 'Ignore chunk: RIFF/\0\0\0\0' },
+            { message: 'Ignore 254 more empty chunks: RIFF/\0\0\0\0' }
+          ]);
+          assert.isBelow(reads, 40, 'reads');
+        } finally {
+          await tokenizer.close();
+        }
+      });
     }
+
+    describe('damaged metadata chunks', () => {
+      const audio = chunk('data', Buffer.alloc(8));
+      const info = (...fields: Buffer[]) => Buffer.concat([Buffer.from('INFO'), ...fields]);
+      const artist = chunk('LIST', info(chunk('IART', Buffer.from('Artist\0'))));
+      const id3Frame = (id: string, body: Buffer) =>
+        Buffer.concat([Buffer.from(id), Buffer.from([0, 0, 0, body.length, 0, 0]), body]);
+      const textFrame = (id: string, text: string) => id3Frame(id, Buffer.from(`\0${text}`));
+      const chapterFrame = (...frames: Buffer[]) =>
+        id3Frame('CHAP', Buffer.concat([Buffer.from('c\0'), Buffer.alloc(16), ...frames]));
+      const id3Tag = (...frames: Buffer[]) => {
+        const body = Buffer.concat(frames);
+        return Buffer.concat([Buffer.from('ID3'), Buffer.from([3, 0, 0, 0, 0, 0, body.length]), body]);
+      };
+      const id3 = id3Tag(textFrame('TIT2', 'Title'));
+
+      function tokenize(data: Buffer, source: string) {
+        const options = { fileInfo: { mimeType: 'audio/wav' } };
+        return source === 'buffer'
+          ? fromBuffer(data, options)
+          : fromStream(Readable.from([data], { objectMode: false }), options);
+      }
+
+      async function parse(data: Buffer, source: string) {
+        const metadata = await (source === 'buffer'
+          ? mm.parseBuffer(data, 'audio/wav')
+          : mm.parseStream(Readable.from([data], { objectMode: false }), 'audio/wav'));
+        assert.strictEqual(metadata.format.numberOfSamples, 4);
+        assert.strictEqual(metadata.format.sampleRate, 8000);
+        return { ...metadata, warnings: metadata.quality.warnings.map(({ message }) => message) };
+      }
+
+      for (const source of ['buffer', 'stream']) {
+        it(`keeps the INFO tags before one which exceeds its list, and the next chunk (${source})`, async () => {
+          const list = info(
+            chunk('INAM', Buffer.from('Title\0')),
+            chunk('ICMT', Buffer.from('Comment\0'), 0x7fffffff).subarray(0, 16)
+          );
+          const { common, warnings } = await parse(wave(audio, chunk('LIST', list), artist), source);
+          assert.strictEqual(common.title, 'Title');
+          assert.strictEqual(common.artist, 'Artist');
+          assert.isUndefined(common.comments);
+          assert.deepEqual(warnings, ['RIFF INFO tag ICMT size exceeds remaining LIST data']);
+        });
+
+        it(`reads a last INFO tag of an odd size without its padding byte (${source})`, async () => {
+          const list = info(chunk('INAM', Buffer.from('Song\0')).subarray(0, 13));
+          const { common, warnings } = await parse(wave(audio, chunk('LIST', list), artist), source);
+          assert.strictEqual(common.title, 'Song');
+          assert.strictEqual(common.artist, 'Artist');
+          assert.isEmpty(warnings);
+        });
+
+        it(`skips the bytes after the last INFO tag (${source})`, async () => {
+          const list = info(chunk('INAM', Buffer.from('Title\0')), Buffer.alloc(4));
+          const { common, warnings } = await parse(wave(audio, chunk('LIST', list), artist), source);
+          assert.strictEqual(common.title, 'Title');
+          assert.strictEqual(common.artist, 'Artist');
+          assert.deepEqual(warnings, ['Ignore 4 bytes after the last RIFF INFO tag']);
+        });
+
+        it(`skips a list without a type (${source})`, async () => {
+          const { common, warnings } = await parse(wave(audio, chunk('LIST', Buffer.alloc(2)), artist), source);
+          assert.strictEqual(common.artist, 'Artist');
+          assert.deepEqual(warnings, ['LIST chunk is too short to hold a list type']);
+        });
+
+        it(`reads an ID3 chunk with its size in the wrong byte order (${source})`, async () => {
+          const tag = chunk('ID3 ', id3);
+          tag.writeUInt32BE(id3.length, 4);
+          const { common, warnings } = await parse(wave(audio, artist, tag), source);
+          assert.strictEqual(common.title, 'Title');
+          assert.strictEqual(common.artist, 'Artist');
+          assert.include(
+            warnings,
+            `Chunk ID3  size ${tag.readUInt32LE(4)} exceeds the ${id3.length + (id3.length & 1)} bytes available`
+          );
+        });
+
+        it(`reads the chunk after a malformed ID3 tag (${source})`, async () => {
+          const malformed = Buffer.from(id3);
+          malformed.write('BAD');
+          const { common, warnings } = await parse(wave(audio, chunk('id3 ', malformed), artist), source);
+          assert.isUndefined(common.title);
+          assert.strictEqual(common.artist, 'Artist');
+          assert.lengthOf(warnings, 1);
+          assert.match(warnings[0], /^Ignore malformed chunk: RIFF\/id3 : expected ID3-header/);
+        });
+
+        it(`does not read a padding byte beyond the RIFF chunk (${source})`, async () => {
+          const list = chunk('LIST', info(Buffer.alloc(1))).subarray(0, 13);
+          list.writeUInt32LE(400, 4);
+          const riff = wave(audio, artist, list);
+          // An odd size, without padding
+          const size = riff.readUInt32LE(4);
+          assert.strictEqual(size & 1, 1);
+          const tokenizer = await tokenize(Buffer.concat([riff.subarray(0, 8 + size), Buffer.from('next')]), source);
+          try {
+            const { common } = await mm.parseFromTokenizer(tokenizer);
+            assert.strictEqual(common.artist, 'Artist');
+            assert.strictEqual(tokenizer.position, 8 + size);
+          } finally {
+            await tokenizer.close();
+          }
+        });
+
+        it(`reads the chunk after an ID3 chunk which is too short for a tag (${source})`, async () => {
+          const { common, warnings } = await parse(wave(audio, chunk('id3 ', Buffer.from('ID3')), artist), source);
+          assert.strictEqual(common.artist, 'Artist');
+          assert.deepEqual(warnings, ['Ignore malformed chunk: RIFF/id3 : too short to hold an ID3v2 header']);
+        });
+
+        it(`reads the chunk after an ID3 tag with a field which cannot be decoded (${source})`, async () => {
+          // A play counter beyond the safe integer range
+          const tag = id3Tag(id3Frame('PCNT', Buffer.alloc(7, 0xff)));
+          const { common, warnings } = await parse(wave(audio, chunk('id3 ', tag), artist), source);
+          assert.strictEqual(common.artist, 'Artist');
+          assert.lengthOf(warnings, 1);
+          assert.match(warnings[0], /^Ignore malformed chunk: RIFF\/id3 : /);
+        });
+
+        for (const [limit, frames] of [
+          ['Frame count', [textFrame('TIT2', 'Title'), textFrame('TPE1', 'Artist')]],
+          ['TPE1 value count', [textFrame('TPE1', 'Artist A/Artist B')]],
+          ['TCON value count', [textFrame('TCON', '(1)(2)')]],
+          ['Embedded frame value count', [chapterFrame(textFrame('TIT2', 'A'), textFrame('TIT3', 'B'))]]
+        ] as [string, Buffer[]][]) {
+          it(`rejects an ID3 tag which exceeds maxMetadataEntries: ${limit} (${source})`, async () => {
+            const file = wave(audio, chunk('id3 ', id3Tag(...frames)), artist);
+            // Within the default limit
+            const { warnings } = await parse(file, source);
+            assert.isEmpty(warnings);
+            const tokenizer = await tokenize(file, source);
+            try {
+              await expect(mm.parseFromTokenizer(tokenizer, { maxMetadataEntries: 1 })).rejects.toThrowError({
+                asymmetricMatch: (error: Error) =>
+                  error instanceof Id3v2LimitError &&
+                  error instanceof Id3v2ContentError &&
+                  error instanceof mm.UnexpectedFileContentError &&
+                  error.message.startsWith(limit)
+              });
+            } finally {
+              await tokenizer.close();
+            }
+          });
+        }
+
+        for (const id of ['CSET', 'bext']) {
+          it(`skips a ${id} chunk which exceeds the RIFF chunk, without reading beyond it (${source})`, async () => {
+            const damaged = chunk(id, Buffer.alloc(8));
+            damaged.writeUInt32LE(400, 4);
+            const riff = wave(audio, artist, damaged);
+            const tokenizer = await tokenize(Buffer.concat([riff, Buffer.alloc(400, 'A')]), source);
+            try {
+              const { common, native, quality } = await mm.parseFromTokenizer(tokenizer);
+              assert.strictEqual(common.artist, 'Artist');
+              assert.deepEqual(
+                native.exif.map(tag => tag.id),
+                ['IART']
+              );
+              assert.deepEqual(quality.warnings, [{ message: 'Data chunk size exceeds file size' }]);
+              assert.strictEqual(tokenizer.position, riff.length);
+            } finally {
+              await tokenizer.close();
+            }
+          });
+        }
+      }
+
+      it('limits a chunk to the size of the file when the size of the RIFF chunk is wrong as well', async () => {
+        const tag = chunk('ID3 ', id3);
+        tag.writeUInt32BE(id3.length, 4);
+        const file = wave(audio, artist, tag);
+        file.writeUInt32LE(0xfffffff0, 4);
+        const { common } = await parse(file, 'buffer');
+        assert.strictEqual(common.title, 'Title');
+        assert.strictEqual(common.artist, 'Artist');
+      });
+    });
+
+    describe('zero padding with a buffer limit below the padding size', () => {
+      const padding = Buffer.alloc(8 * 255);
+      const info = chunk('LIST', Buffer.concat([Buffer.from('INFO'), chunk('INAM', Buffer.from('After\0'))]));
+      const data = wave(chunk('data', Buffer.alloc(8)), padding, info);
+
+      it('respects the maxMemoryAllocation option', async () => {
+        const { common, quality } = await mm.parseStream(Readable.from([data], { objectMode: false }), 'audio/wav', {
+          maxMemoryAllocation: 1024
+        });
+        assert.strictEqual(common.title, 'After');
+        assert.includeDeepMembers(quality.warnings, [{ message: 'Ignore 254 more empty chunks: RIFF/\0\0\0\0' }]);
+      });
+
+      it('respects a smaller limit of a caller-provided tokenizer', async () => {
+        const tokenizer = await fromStream(Readable.from([data], { objectMode: false }), {
+          fileInfo: { mimeType: 'audio/wav' },
+          maxBufferSize: 100
+        });
+        try {
+          const { common, quality } = await mm.parseFromTokenizer(tokenizer);
+          assert.strictEqual(common.title, 'After');
+          assert.includeDeepMembers(quality.warnings, [{ message: 'Ignore 254 more empty chunks: RIFF/\0\0\0\0' }]);
+        } finally {
+          await tokenizer.close();
+        }
+      });
+    });
   });
 });

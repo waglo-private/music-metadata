@@ -250,6 +250,19 @@ describe('Parse MP3 files', () => {
     assert.approximately(result.format.duration!, durationSleepAwayMp3, 1 / 10);
   });
 
+  // The audio is preceded by junk, in which a few bytes read as an ADTS frame
+  it.each(['Sleep Away.mp3', "07 - I'm Cool.mp3"])(
+    'does not take the profile of a false ADTS sync for that of the MPEG audio: %s',
+    async sample => {
+      for (const options of [{}, { duration: true }]) {
+        const { format } = await mm.parseFile(path.join(mp3SamplePath, sample), options);
+        assert.strictEqual(format.codec, 'MPEG 1 Layer 3');
+        assert.notInclude(format.codecProfile ?? '', 'AAC');
+        assert.notInclude(format.trackInfo[0].codecProfile ?? '', 'AAC');
+      }
+    }
+  );
+
   it('should be able to parse: Sleep Away.mp3', () => {
     const filePath = path.join(mp3SamplePath, 'Sleep Away.mp3');
 
@@ -431,7 +444,7 @@ describe('Parse MP3 files', () => {
        Exact length: 06:13
 
        Audacity:   16463232
-       Calculated: 16462080
+       Previous single-frame-size estimate: 16462080
        --------------------------------------------------------*/
 
       const filePath = path.join(samplePath, 'mp3/regress-GH-56.mp3');
@@ -442,7 +455,7 @@ describe('Parse MP3 files', () => {
           const expectedTags = parser.randomRead ? ['ID3v2.3', 'APEv2'] : ['ID3v2.3'];
           assert.deepEqual(format.tagTypes, expectedTags, 'format.tagTypes');
           assert.strictEqual(format.sampleRate, 44100, 'format.sampleRate');
-          assert.strictEqual(format.duration, 16462080 / format.sampleRate, 'format.duration');
+          assert.strictEqual(format.duration, 16463232 / format.sampleRate, 'format.duration');
         });
       });
 
@@ -452,7 +465,7 @@ describe('Parse MP3 files', () => {
         const expectedTags = parser.randomRead ? ['ID3v2.3', 'APEv2'] : ['ID3v2.3'];
         assert.deepEqual(format.tagTypes, expectedTags, 'format.tagTypes');
         assert.strictEqual(format.sampleRate, 44100, 'format.sampleRate');
-        assert.strictEqual(format.duration, 16462080 / format.sampleRate, 'format.duration');
+        assert.strictEqual(format.duration, 16463232 / format.sampleRate, 'format.duration');
       });
 
       it('debug single', async context => {
@@ -461,7 +474,7 @@ describe('Parse MP3 files', () => {
         const expectedTags = parser.randomRead ? ['ID3v2.3', 'APEv2'] : ['ID3v2.3'];
         assert.deepEqual(format.tagTypes, expectedTags, 'format.tagTypes');
         assert.strictEqual(format.sampleRate, 44100, 'format.sampleRate');
-        assert.strictEqual(format.duration, 16462080 / format.sampleRate, 'format.duration');
+        assert.strictEqual(format.duration, 16463232 / format.sampleRate, 'format.duration');
       });
     });
 

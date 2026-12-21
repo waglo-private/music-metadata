@@ -25,6 +25,36 @@ import { Parsers } from './helpers/metadata-parsers.js';
 import { samplePath } from './helpers/util.js';
 
 describe('ID3v2', () => {
+  describe('truncated SYLT frame', () => {
+    const header = [0, ...Buffer.from('eng'), 2, 1];
+    const line = [...Buffer.from('First line\0'), 0, 0, 4, 226];
+    const syncText = [{ text: 'First line', timestamp: 1250 }];
+    const frame = (id: string, body: number[]) => [...Buffer.from(id), 0, 0, 0, body.length, 0, 0, ...body];
+
+    for (const [name, body, warning, expected] of [
+      ['an empty frame', [], undefined, undefined],
+      ['a truncated header', header.slice(0, 5), 'header', undefined],
+      ['a trailing zero byte', [...header, 0, ...line, 0], 'timestamp', syncText],
+      ['a truncated timestamp', [...header, 0, ...line, 65, 0, 0, 0, 1], 'timestamp', syncText]
+    ] as [string, number[], string | undefined, typeof syncText | undefined][]) {
+      for (const major of [3, 4]) {
+        it(`reads the other ID3v2.${major} frames with ${name}`, async () => {
+          const frames = [...frame('SYLT', body), ...frame('TIT2', [0, ...Buffer.from('Title')])];
+          const tag = [...Buffer.from('ID3'), major, 0, 0, 0, 0, 0, frames.length, ...frames];
+          const { common, quality } = await mm.parseBuffer(Uint8Array.from(tag), 'audio/mpeg');
+          assert.strictEqual(common.title, 'Title');
+          assert.deepEqual(common.lyrics?.[0].syncText, expected);
+          if (warning) {
+            assert.include(
+              quality.warnings.map(({ message }) => message),
+              `id3v2.${major} type=SYLT frame has a truncated ${warning}`
+            );
+          }
+        });
+      }
+    }
+  });
+
   describe('variable-length counters', () => {
     for (const length of [4, 6, 7, 8]) {
       const counter = new Uint8Array(length);
@@ -150,6 +180,18 @@ describe('ID3v2', () => {
       }
       const frame = Buffer.concat([header, payload]);
       return Buffer.concat([Buffer.from([0x49, 0x44, 0x33, major, 0, 0]), syncSafe(frame.length), frame]);
+    }
+
+    for (const [major, id] of [
+      [3, 'IPLS'],
+      [4, 'TIPL']
+    ] as const) {
+      it(`removes the space after a comma between the names of ID3v2.${major} credits`, async () => {
+        const data = fixture(major, id, ['producer', 'Ann, Bob ,Carol', 'engineer', 'Dave']);
+        const { common } = await mm.parseBuffer(data, 'audio/mpeg');
+        assert.deepEqual(common.producers, ['Ann', 'Bob', 'Carol']);
+        assert.deepEqual(common.engineers, ['Dave']);
+      });
     }
 
     for (const [major, id] of [
@@ -1400,11 +1442,21 @@ describe('ID3v2', () => {
               }
             });
 
-            it(`rejects an invalid embedded ID3 header (${source})`, async () => {
+            it(`${container.root === 'RIFF' ? 'skips' : 'rejects'} an invalid embedded ID3 header (${source})`, async () => {
               const invalidTag = textTag('TIT2', 'Title');
               invalidTag.write('BAD');
               const tokenizer = await tokenize(sample(invalidTag));
               try {
+                if (container.root === 'RIFF') {
+                  const { native, quality } = await parseFromTokenizer(tokenizer);
+                  assert.isEmpty(native);
+                  assert.lengthOf(quality.warnings, 1);
+                  assert.include(
+                    quality.warnings[0].message,
+                    "expected ID3-header file-identifier 'ID3' was not found"
+                  );
+                  return;
+                }
                 await expect(parseFromTokenizer(tokenizer)).rejects.toThrowError({
                   asymmetricMatch: (error: Error) =>
                     error instanceof Id3v2ContentError &&
@@ -1417,10 +1469,17 @@ describe('ID3v2', () => {
               }
             });
 
-            it(`rejects an ID3 size that extends into the next chunk (${source})`, async () => {
+            it(`${container.root === 'RIFF' ? 'skips' : 'rejects'} an ID3 size that extends into the next chunk (${source})`, async () => {
               const oversizedTag = Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 30]);
               const tokenizer = await tokenize(sample(oversizedTag, textTag('TPE1', 'Artist')));
               try {
+                if (container.root === 'RIFF') {
+                  const { common, quality } = await parseFromTokenizer(tokenizer);
+                  assert.strictEqual(common.artist, 'Artist', 'reads the next chunk');
+                  assert.lengthOf(quality.warnings, 1);
+                  assert.include(quality.warnings[0].message, 'ID3v2 tag size 30 exceeds remaining file size 0');
+                  return;
+                }
                 await expect(parseFromTokenizer(tokenizer)).rejects.toThrowError({
                   asymmetricMatch: (error: Error) =>
                     error instanceof Id3v2ContentError &&

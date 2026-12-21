@@ -536,7 +536,7 @@ describe('Parse Ogg', () => {
       });
 
       for (const field of ['header', 'mime', 'description', 'data']) {
-        it(`rejects an invalid picture ${field} without a raw bounds error`, async () => {
+        it(`skips a picture with an invalid ${field} with a warning`, async () => {
           let data = picture();
           if (field === 'header') {
             data = data.subarray(0, 31);
@@ -547,8 +547,13 @@ describe('Parse Ogg', () => {
           } else {
             data.writeUInt32BE(0xffffffff, data.length - 8);
           }
-          const packet = block(6, data, true);
-          await rejects(parseMetadataPacket(packet), UnexpectedFileContentError);
+          const { common, format, quality } = await parseMetadataPacket(block(6, data, true));
+          assert.isUndefined(common.picture);
+          assert.equal(format.codec, 'FLAC');
+          assert.lengthOf(
+            quality.warnings.filter(warning => warning.message.startsWith('Malformed FLAC picture skipped: ')),
+            1
+          );
         });
       }
 
@@ -697,7 +702,8 @@ describe('Parse Ogg', () => {
         assert.deepEqual(vorbis.DESCRIPTION, ['A remark about this file'], 'vorbis.DESCRIPTION');
         assert.deepEqual(vorbis.PUBLISHER, ['Test Label'], 'vorbis.PUBLISHER');
         assert.strictEqual(common.title, 'Vorbis Comment Test', 'common.title');
-        assert.deepEqual(common.comments, [{ text: 'A remark about this file' }], 'common.comment');
+        assert.deepEqual(common.description, ['A remark about this file'], 'common.description');
+        assert.isUndefined(common.comments, 'common.comments');
         assert.deepEqual(common.labels, ['Test Label'], 'common.label');
       });
     });

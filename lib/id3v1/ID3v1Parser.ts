@@ -1,14 +1,14 @@
-import { textDecode } from '@borewit/text-codec';
-import initDebug from 'debug';
-import { type IGetToken, type IRandomAccessTokenizer, type ITokenizer, isRandomAccessTokenizer } from 'strtok3';
+import { createDebug } from 'obug';
+import { type IGetToken, type ITokenizer, isRandomAccessTokenizer } from 'strtok3';
 import { StringType, UINT8 } from 'token-types';
 import { APEv2Parser } from '../apev2/APEv2Parser.js';
 import { BasicParser } from '../common/BasicParser.js';
 import type { INativeMetadataCollector } from '../common/MetadataCollector.js';
 import * as util from '../common/Util.js';
 import type { AnyTagValue, IApeHeader, IPrivateOptions } from '../type.js';
+import { id3v1TagLength, isID3v1Header } from './ID3v1Header.js';
 
-const debug = initDebug('music-metadata:parser:ID3v1');
+const debug = createDebug('music-metadata:parser:ID3v1');
 
 /**
  * ID3v1 Genre mappings
@@ -213,7 +213,6 @@ export const Genres = [
  * ID3v1 tag header interface
  */
 interface IId3v1Header {
-  header: string;
   title?: string;
   artist?: string;
   album?: string;
@@ -228,7 +227,7 @@ interface IId3v1Header {
  * Wiki: https://en.wikipedia.org/wiki/ID3
  */
 const Iid3v1Token: IGetToken<IId3v1Header | null> = {
-  len: 128,
+  len: id3v1TagLength,
 
   /**
    * @param buf Buffer possibly holding the 128-byte ID3v1/1.1 metadata header
@@ -236,8 +235,7 @@ const Iid3v1Token: IGetToken<IId3v1Header | null> = {
    * @returns ID3v1/1.1 header if the first 3 bytes equal 'TAG', otherwise null is returned
    */
   get: (buf: Uint8Array, off): IId3v1Header | null => {
-    const header = new Id3v1StringType(3).get(buf, off);
-    if (header !== 'TAG') {
+    if (!isID3v1Header(buf, off)) {
       return null;
     }
 
@@ -246,7 +244,6 @@ const Iid3v1Token: IGetToken<IId3v1Header | null> = {
     // ID3v1.1 replaces the final two comment bytes with a zero separator and a nonzero track number.
     const hasTrack = zeroByte === 0 && track !== 0;
     return {
-      header,
       title: new Id3v1StringType(30).get(buf, off + 3),
       artist: new Id3v1StringType(30).get(buf, off + 33),
       album: new Id3v1StringType(30).get(buf, off + 63),
@@ -314,6 +311,10 @@ export class ID3v1Parser extends BasicParser {
       debug('Already consumed the last 128 bytes');
       return;
     }
+    if (this.options.hasID3v1 === false && isRandomAccessTokenizer(this.tokenizer)) {
+      this.tokenizer.setPosition(this.tokenizer.fileInfo.size);
+      return;
+    }
     const header = await this.tokenizer.readToken<IId3v1Header | null>(Iid3v1Token, offset);
     if (header) {
       debug('ID3v1 header found at: pos=%s', this.tokenizer.fileInfo.size - Iid3v1Token.len);
@@ -335,15 +336,4 @@ export class ID3v1Parser extends BasicParser {
   private async addTag(id: string, value: AnyTagValue): Promise<void> {
     await this.metadata.addTag('ID3v1', id, value);
   }
-}
-
-export async function hasID3v1Header(tokenizer: IRandomAccessTokenizer): Promise<boolean> {
-  if (tokenizer.fileInfo.size >= 128) {
-    const tag = new Uint8Array(3);
-    const position = tokenizer.position;
-    await tokenizer.readBuffer(tag, { position: tokenizer.fileInfo.size - 128 });
-    tokenizer.setPosition(position); // Restore tokenizer position
-    return textDecode(tag, 'latin1') === 'TAG';
-  }
-  return false;
 }

@@ -6,11 +6,13 @@ import type { WriteOptions } from '../core/types.js';
 import type { InternalPatch } from '../mapping/common.js';
 import { type AtomBudget, atom, type Box, boxes, copyBox, fourcc, header, limit, maxAtoms, zeros } from './atoms.js';
 import { chapterUpdate } from './chapters.js';
+import { relocateFragments, replacedRange } from './fragments.js';
 import { editItems } from './tags.js';
 
 /**
- * Rebuild only moov; copy media ranges unchanged and relocate absolute chunk offsets.
- * stco/co64 contain file offsets, so media after the replaced movie moves by its size delta.
+ * Rebuild moov and optionally insert chapter media immediately after it; copy source media unchanged.
+ * Relocate stco/co64 offsets after the movie by the combined metadata and chapter-media size delta.
+ * The fragments of a fragmented file move as well, see relocateFragments.
  * https://developer.apple.com/documentation/quicktime-file-format/chunk_offset_atom
  */
 export async function buildMp4Update(
@@ -46,9 +48,6 @@ export async function buildMp4Update(
       throw new InvalidFileError('Invalid MP4 top-level size');
     }
     const box = { type: fourcc(bytes, 4), start, end: start + size, header: h };
-    if (['moof', 'sidx', 'mfra'].includes(box.type)) {
-      throw new UnsupportedFeatureError('Fragmented/indexed MP4 is not supported');
-    }
     if (['meta', 'meco', 'iloc', 'saio', 'cmov'].includes(box.type)) {
       throw new UnsupportedFeatureError('Top-level MP4 metadata is not supported');
     }
@@ -63,19 +62,42 @@ export async function buildMp4Update(
     throw new InvalidFileError('MP4 requires one moov and media data');
   }
   const movie = movies[0];
+  // A segment index locates its fragments relative to its own end, which a movie in between would move apart.
+  // https://www.w3.org/TR/mse-byte-stream-format-isobmff/
+  if (top.some(b => (b.type === 'sidx' || b.type === 'ssix') && b.start < movie.start)) {
+    throw new UnsupportedFeatureError('MP4 segment index preceding the movie is not supported');
+  }
+  const fragmented = top.some(b => b.type === 'moof');
   if (movie.end - movie.start > limit) {
     throw new UnsupportedFeatureError('MP4 movie metadata exceeds 64 MiB');
   }
   const original = await source.read(movie.start, movie.end - movie.start);
+  // The samples of a chapter track are in the fragments, and a chapter list is bound to the duration of the movie
+  if (fragmented && patch.chapters?.length) {
+    throw new UnsupportedFeatureError('Chapter writing is not supported for fragmented MP4');
+  }
   const chapterEdit =
     patch.chapters === undefined
       ? undefined
-      : chapterUpdate(original, header(original, 0, original.length), patch.chapters);
+      : chapterUpdate(
+          original,
+          header(original, 0, original.length),
+          patch.chapters,
+          options.mp4ChapterFormat ?? 'nero'
+        );
+  if (fragmented && chapterEdit?.removedTrackStarts.size) {
+    throw new UnsupportedFeatureError('Chapter removal is not supported for fragmented MP4');
+  }
+  // Chapters are not written to a fragmented file: no chapter media is inserted before its fragments
+  const chapterTrack = chapterEdit?.quickTime;
+  const chapterMediaLength = chapterTrack?.media.length ?? 0;
   const containers = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'edts', 'dinf', 'udta']);
   let metadataCount = 0;
   let budget: AtomBudget = { remaining: maxAtoms };
   let offsetTables = 0;
   let offsetCount = 0;
+  /** Whether a chunk offset of the current build refers to media following the movie, which moves by the size delta */
+  let relocates = false;
   const media = top.filter(b => b.type === 'mdat');
   const containsMedia = (offset: number) => {
     let low = 0;
@@ -119,15 +141,26 @@ export async function buildMp4Update(
       if (path === '/moov/trak' && chapterEdit.removedTrackStarts.has(box.start)) {
         return new Uint8Array();
       }
-      if (path === '/moov/udta/chpl') {
+      // Every place the reader takes a Nero list from
+      if (path === '/moov/udta/chpl' || path === '/moov/chpl') {
         return new Uint8Array();
       }
       if (path === '/moov/trak/tref') {
         const references = boxes(bytes, box.start + box.header, box.end, budget).filter(ref => ref.type !== 'chap');
-        return references.length ? atom('tref', ...references.map(ref => copyBox(bytes, ref))) : new Uint8Array();
+        const parts = references.map(ref => copyBox(bytes, ref));
+        if (chapterTrack?.referenceStarts.has(box.start)) {
+          parts.push(chapterTrack.reference);
+        }
+        return parts.length ? atom('tref', ...parts) : new Uint8Array();
+      }
+      // Only the movie header the offset was taken from: an atom of that name may occur elsewhere
+      if (path === '/moov/mvhd' && chapterTrack) {
+        const updated = new Uint8Array(copyBox(bytes, box));
+        Token.UINT32_BE.put(updated, chapterTrack.nextTrackIdOffset - box.start, chapterTrack.nextTrackId);
+        return updated;
       }
     }
-    if (['mvex', 'iloc', 'saio', 'cmov', 'meco'].includes(box.type)) {
+    if (['iloc', 'saio', 'cmov', 'meco'].includes(box.type)) {
       throw new UnsupportedFeatureError(`Unsupported MP4 offset structure: ${box.type}`);
     }
     if (box.type === 'dref') {
@@ -175,7 +208,10 @@ export async function buildMp4Update(
         if (!containsMedia(physical)) {
           throw new UnsupportedFeatureError('MP4 chunk references external or non-media data');
         }
-        const updated = offset + BigInt(physical >= movie.end ? delta : 0);
+        if (physical >= movie.end) {
+          relocates = true;
+        }
+        const updated = offset + BigInt(physical >= movie.end ? delta + chapterMediaLength : 0);
         if (updated > 0xffffffffn) {
           wide = true;
         }
@@ -185,7 +221,7 @@ export async function buildMp4Update(
       for (let i = 0; i < count; i++) {
         const pos = 8 + i * width;
         const original = width === 4 ? BigInt(Token.UINT32_BE.get(body, pos)) : Token.UINT64_BE.get(body, pos);
-        const offset = original + BigInt(original >= BigInt(movie.end) ? delta : 0);
+        const offset = original + BigInt(original >= BigInt(movie.end) ? delta + chapterMediaLength : 0);
         if (wide) {
           Token.UINT64_BE.put(output, 8 + i * 8, offset);
         } else {
@@ -234,6 +270,22 @@ export async function buildMp4Update(
       const parts = boxes(bytes, box.start + box.header, box.end, budget).map(c =>
         rebuild(bytes, c, delta, depth + 1, path)
       );
+      if (
+        path === '/moov/trak' &&
+        chapterTrack?.ownerStarts.has(box.start) &&
+        !chapterTrack.ownersWithReferences.has(box.start)
+      ) {
+        parts.push(atom('tref', chapterTrack.reference));
+      }
+      if (path === '/moov' && chapterTrack) {
+        const offset = movie.end + delta + 8;
+        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(source.size + delta + chapterMediaLength)) {
+          throw new UnsupportedFeatureError('QuickTime chapter offset exceeds safe range');
+        }
+        // The chapter media follows the movie: its chunk offset depends on the size delta
+        relocates = true;
+        parts.push(chapterTrack.buildTrack(offset));
+      }
       if (path === '/moov/udta' && box.start === userData[0]?.start) {
         if (!existingMeta) {
           parts.push(newMeta());
@@ -256,6 +308,7 @@ export async function buildMp4Update(
     budget = { remaining: maxAtoms };
     offsetTables = 0;
     offsetCount = 0;
+    relocates = false;
     const result = rebuild(original, header(original, 0, original.length), delta);
     if (!offsetTables) {
       throw new UnsupportedFeatureError('MP4 requires a chunk-offset table');
@@ -265,23 +318,25 @@ export async function buildMp4Update(
     }
     return result;
   };
-  let updated = build(0);
-  for (let pass = 0; ; pass++) {
+  // The movie is built for an assumed size delta, as its chunk offsets depend on its own size.
+  // Rebuild until the assumed delta is the delta of the result: promoting stco to co64 grows the movie again.
+  let delta = 0;
+  let updated = build(delta);
+  for (let pass = 0; relocates && updated.length - original.length !== delta; pass++) {
     if (pass === 16) {
       throw new UnsupportedFeatureError('MP4 chunk offset promotion did not converge');
     }
-    const next = build(updated.length - original.length);
-    if (next.length === updated.length) {
-      updated = next;
-      break;
-    }
-    updated = next;
+    delta = updated.length - original.length;
+    updated = build(delta);
   }
+  delta = updated.length - original.length;
+  const replacements = fragmented && delta ? await relocateFragments(source, top, movie.end, delta) : [];
   return {
     chunks: [
-      { source, offset: 0, length: movie.start },
+      ...replacedRange(source, 0, movie.start, replacements),
       updated,
-      { source, offset: movie.end, length: source.size - movie.end }
+      ...(chapterTrack ? [chapterTrack.media] : []),
+      ...replacedRange(source, movie.end, source.size, replacements)
     ],
     paddingBytes: 0
   };

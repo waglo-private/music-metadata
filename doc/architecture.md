@@ -33,21 +33,22 @@ tags to the destination container’s native representation and copies the audio
 | `bytes.ts` | Low-level read/write utilities: `readUInt*`, `encodeUtf8`, `decodeUtf8`, `concatBytes`, `ensureAvailable`. |
 | `lyrics.ts` | `normalizeLyrics`, `lyricsText` — cross-format lyrics normalization. |
 | `errors.ts` | Writer-specific errors: `InvalidPatchError`, `UnsupportedFormatError`, `UnsupportedFeatureError`, `WriteError`. |
-| `shared.ts` | Shared format dispatch (`buildStreamedUpdate`) and validation (`assertPatch`, `assertSupported`) used by both Node and browser entry points. |
+| `shared.ts` | Shared format dispatch (`buildUpdate`), the buffer update of both entry points (`updateSourceBuffer`) and validation (`assertPatch`, `assertSupported`) used by both Node and browser entry points. |
 
 ### Format writers
 
 | Format | Entry | Notes |
 |---|---|---|
 | FLAC | `lib/write/flac/flac.ts` | Rewrites PICTURE, VORBIS_COMMENT and PADDING blocks; preserves other metadata blocks and audio. |
-| MP3/ID3v2.4 | `lib/write/id3v2/id3v2.ts` | Replaces leading ID3v2 tag, optionally trailing ID3v1; frames via `frames.ts`. |
+| MP3/ID3v2.4 | `lib/write/id3v2/id3v2.ts` | Replaces the leading ID3v2 tags by one, optionally removes a trailing ID3v1; frames via `frames.ts`. |
 | WAV | `lib/write/wav/wav.ts` | Rewrites the `id3 ` chunk and copies all other chunks, including LIST/INFO, unchanged. |
 | MP4 | `lib/write/mp4/mp4.ts` | Box-based rebuild; tags via `tags.ts`, atoms via `atoms.ts`. |
-| Ogg Vorbis/Opus | `lib/write/ogg/ogg.ts` | Page-based rebuild; Vorbis comments via `vorbis/comment.ts`. |
+| Ogg Vorbis/Opus/Speex/FLAC | `lib/write/ogg/ogg.ts` | Page-based rebuild; Vorbis comments via `vorbis/comment.ts`, FLAC metadata blocks via `flac/flac.ts`. |
 
 ### Common mapping (`lib/write/mapping/`)
 
-- `common.ts` — `COMMON_FIELDS` maps common tag names to native IDs for ID3 and Vorbis; `normalizeCommonPatch` handles aliases (e.g., `year` → `date`, `totaltracks` → `track.of`), ReplayGain structuring, and extra fields.
+- `common.ts` — `normalizeCommonPatch` handles aliases such as `year` → `date` and `trackTotal` → `track.of`, and converts ReplayGain values to text.
+- `fields.ts` — Groups native tags by common field for the writers and resolves the preferred text field for ID3 and Vorbis.
 - `id3v2.ts` — Applies common patch to ID3 frames (text, APIC, USLT/SYLT, POPM, TXXX, etc.).
 - `vorbis.ts` — Applies common patch to Vorbis comment fields (including `METADATA_BLOCK_PICTURE` for pictures).
 
@@ -60,11 +61,15 @@ tags to the destination container’s native representation and copies the audio
 
 ## From native tags to common tags
 
-Parsers call `MetadataCollector.addTag(tagType, id, value)` (`lib/common/MetadataCollector.ts`). The collector keeps the native tags and maps them through `CombinedTagMapper` (`lib/common/CombinedTagMapper.ts`), which has one mapper per tag format: ID3v1, ID3v2.2, ID3v2.3/ID3v2.4, MP4, Vorbis, APEv2, ASF, RIFF INFO, Matroska, AIFF and CAF. `MetadataCollector` applies tag precedence from `TagPriority` and normalizes values before returning `common`; unmapped native tags remain available in `native`. [doc-gen/gen.ts](../doc-gen/gen.ts) uses the same mappers to regenerate [common_metadata.md](common_metadata.md).
+Parsers call `MetadataCollector.addTag(tagType, id, value)` (`lib/common/MetadataCollector.ts`). The collector keeps the native tags and maps them through `CombinedTagMapper` (`lib/common/CombinedTagMapper.ts`), which has one mapper per tag format: ID3v1, ID3v2.2, ID3v2.3/ID3v2.4, MP4, Vorbis, APEv2, ASF, RIFF INFO, Matroska, AIFF and CAF. `MetadataCollector` applies tag precedence from `TagPriority` and normalizes values before returning `common`; unmapped native tags remain available in `native`. [doc/mapping/generate.mjs](mapping/generate.mjs) uses the same mappers to generate the `mapping.json` of the [tag mapping viewer](https://borewit.github.io/music-metadata/doc/mapping/), which the Pages workflow publishes from master.
 
 ## From common tags to native tags (writer)
 
-The writer uses `lib/write/mapping/common.ts` as the single source of truth for common→native field mappings (`COMMON_FIELDS`). Format-specific writers (`id3v2.ts`, `vorbis.ts`, `mp4/tags.ts`, `flac/flac.ts`) translate the normalized patch into native frames/boxes/blocks.
+ID3 and Vorbis writers reuse native names from the reader maps.
+When several names map to the same common field, the writer specifies which name to write.
+Each writer keeps its own field order and handles structured fields such as track numbers, lyrics and pictures.
+MP4 shares its writable text items in [MP4TextAtoms.ts](../lib/mp4/MP4TextAtoms.ts) and keeps read-only aliases in the reader.
+The [test fixtures](../test/helpers/common-tags.ts) specify the expected native names independently.
 
 ## Resource limits (`lib/common/Allocation.ts`)
 
@@ -72,7 +77,7 @@ The writer uses `lib/write/mapping/common.ts` as the single source of truth for 
 |---|---|---|
 | `maxMemoryAllocation` | 64 MiB | A single metadata payload, accumulated Ogg packet, tokenizer lookahead or `file-type` read buffer. |
 | `maxMetadataEntries` | 100,000 | An individual decoded metadata list, table or buffered container structure. |
-| `maxChapterCount` | 1,000 | Returned MP4 and ID3v2 chapters; excess chapters are omitted with a warning. MP4 chapters still require `includeChapters`. |
+| `maxChapterCount` | 1,000 | Returned MP4, ID3v2 and Vorbis comment chapters; excess chapters are omitted with a warning. MP4 chapters still require `includeChapters`. |
 
 `ParserFactory.parse()` validates all three options as positive safe integers before scanning or parsing. Parsers use `validateAllocation`/`readBuffer`/`readToken` before allocating buffers from untrusted lengths, and the entry/chapter helpers where those limits apply. These are per-buffer or per-structure limits, not a cap on total process memory or total collected metadata. See [read-allocation-limits.test.ts](../test/read-allocation-limits.test.ts).
 
@@ -87,15 +92,15 @@ Both work under ESM because the imported values are only used at call time.
 
 1. Add `lib/<format>/` with a loader and parser implementing the interfaces in [ParserFactory.ts](../lib/ParserFactory.ts). Reuse shared tag readers when the format embeds ID3v2, APEv2 or Vorbis comments.
 2. Register the loader in the `ParserFactory` constructor, declare its extensions and MIME types, and add its identifier to `ParserType` in [lib/type.ts](../lib/type.ts).
-3. For a new native tag format, register a mapper in [CombinedTagMapper.ts](../lib/common/CombinedTagMapper.ts). Add the tag identifier to `TagType` in [GenericTagTypes.ts](../lib/common/GenericTagTypes.ts) and to `TagPriority` in [MetadataCollector.ts](../lib/common/MetadataCollector.ts); without a priority entry, mapped tags are silently dropped.
+3. For a new native tag format, register a mapper in [CombinedTagMapper.ts](../lib/common/CombinedTagMapper.ts). Add the tag identifier to `TagType` in [GenericTagTypes.ts](../lib/common/GenericTagTypes.ts) and set its priority in `TagPriority` in [MetadataCollector.ts](../lib/common/MetadataCollector.ts).
 4. Apply the allocation, entry and chapter limits when reading untrusted lengths or counts.
 5. Add a `test/test-file-<format>.ts` suite for a new format. Extend the matching suite for an existing format; DSDIFF uses `test/test-dsdiff.ts`. Use small local fixtures in `test/samples` and follow [CONTRIBUTING.md](../CONTRIBUTING.md#unit-tests-and-fixtures).
 
 ## Adding writer support for a format
 
 1. Implement format writer in `lib/write/<format>/` following the pattern of existing writers (detect → rebuild metadata → copy audio).
-2. Add format case to `buildStreamedUpdate` in `lib/write/core/shared.ts` (for streamed containers) or to the direct-write path in `lib/write/index.ts` (for FLAC/ID3).
-3. Extend `COMMON_FIELDS` in `lib/write/mapping/common.ts` with the format's native IDs.
+2. Add a format case to `buildUpdate` in `lib/write/core/shared.ts`. Load the writer there with a dynamic `import()`, so it is not part of the code loaded with the entry points.
+3. Reuse the format's reader map for native IDs and specify the preferred name where aliases exist.
 4. Add format-specific mapping in `lib/write/mapping/<format>.ts` if needed.
 5. Add `test/write-file-<format>.test.ts` with fixtures.
 
@@ -130,5 +135,5 @@ Direct dependencies and their roles (see [package.json](../package.json) for ver
 | [token-types](https://github.com/Borewit/token-types) | Binary numeric and string tokens. |
 | [@borewit/text-codec](https://github.com/Borewit/text-codec) | Metadata text encoding and decoding. |
 | [content-type](https://github.com/jshttp/content-type), [media-typer](https://github.com/jshttp/media-typer) | Content-Type and MIME parsing for loader selection. |
-| [debug](https://github.com/debug-js/debug) | Namespaced diagnostic logging. |
+| [obug](https://github.com/sxzz/obug) | Namespaced diagnostic logging. |
 | [win-guid](https://github.com/Borewit/win-guid) | Windows GUID decoding for ASF. |

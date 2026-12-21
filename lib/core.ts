@@ -3,23 +3,13 @@
  */
 
 import type { Readable } from 'node:stream';
-import {
-  type AnyWebByteStream,
-  fromBlob,
-  fromBuffer,
-  fromWebStream,
-  type IFileInfo,
-  type IRandomAccessTokenizer,
-  type ITokenizer
-} from 'strtok3';
-import { APEv2Parser } from './apev2/APEv2Parser.js';
+import { type AnyWebByteStream, fromBlob, fromBuffer, fromWebStream, type IFileInfo, type ITokenizer } from 'strtok3';
 import { getTokenizerOptions } from './common/Allocation.js';
-import { hasID3v1Header } from './id3v1/ID3v1Parser.js';
-import { getLyricsHeaderLength } from './lyrics3/Lyrics3.js';
 import { ParserFactory } from './ParserFactory.js';
-import type { IAudioMetadata, IOptions, IPicture, IPrivateOptions } from './type.js';
+import type { IAudioMetadata, IOptions, IPicture } from './type.js';
 
 export type { IFileInfo } from 'strtok3';
+export { scanAppendingHeaders } from './id3v1/TrailingTags.js';
 export * from './ParseError.js';
 export { CouldNotDetermineFileTypeError, UnsupportedFileTypeError } from './ParseError.js';
 export {
@@ -33,6 +23,7 @@ export {
   type IChapter,
   type ICommonMetadata,
   type ICommonTagsResult,
+  type ICustomTag,
   type IFormat,
   type IID3v1NativeTagMap,
   type IID3v22NativeTagMap,
@@ -57,11 +48,13 @@ export {
   type ITrackInfo,
   type ITypedNativeTagDict,
   type ITypedNativeTags,
+  type IUrlTag,
   type IVideoTrack,
   type IVorbisNativeTagMap,
   LyricsContentType,
   TimestampFormat,
-  TrackType
+  TrackType,
+  type UrlType
 } from './type.js';
 export * from './write/browser.js';
 
@@ -135,12 +128,15 @@ export function parseFromTokenizer(tokenizer: ITokenizer, options?: IOptions): P
   return parserFactory.parse(tokenizer, options);
 }
 
+export { getArtist, getArtists } from './common/Artists.js';
+
 /**
  * Create a dictionary ordered by their tag id (key)
  * @param nativeTags list of tags
  * @returns tags indexed by id
  */
 export { orderTags } from './common/Util.js';
+export { type ILrcOptions, lrcToLyrics, lyricsToLrc } from './lrc/LrcText.js';
 
 /**
  * Convert rating to 1-5 star rating
@@ -164,17 +160,6 @@ export function selectCover(pictures?: IPicture[]): IPicture | null {
     pictures?.[0] ??
     null
   );
-}
-
-export async function scanAppendingHeaders(tokenizer: IRandomAccessTokenizer, options: IPrivateOptions = {}) {
-  let apeOffset = tokenizer.fileInfo.size;
-  if (await hasID3v1Header(tokenizer)) {
-    apeOffset -= 128;
-    const lyricsLen = await getLyricsHeaderLength(tokenizer);
-    apeOffset -= lyricsLen;
-  }
-
-  options.apeHeader = await APEv2Parser.findApeFooterOffset(tokenizer, apeOffset);
 }
 
 /**

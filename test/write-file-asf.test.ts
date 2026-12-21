@@ -665,6 +665,27 @@ describe('WMA / ASF metadata writing', () => {
     expect((await tags(await updateBuffer(withTotal, { track: null }))).trackTotal).toBeUndefined();
   });
 
+  it.each([0, 4096])('writes without padding by default (existing padding: %i)', async padding => {
+    const input = synthetic(
+      padding
+        ? [
+            object(AsfGuid.PaddingObject, Buffer.alloc(padding)),
+            extension([object(AsfGuid.PaddingObject, Buffer.alloc(padding))])
+          ]
+        : []
+    );
+    expect(Buffer.from(await updateBuffer(input, {}))).toEqual(input);
+    const output = await updateBuffer(input, { title: 'New' });
+    expect(objects(output).some(obj => obj.guid === AsfGuid.PaddingObject.str)).toBe(false);
+    if (padding) {
+      const headerExtension = rawObject(output, AsfGuid.HeaderExtensionObject);
+      expect(objects(headerExtension, 46, headerExtension.length)).toEqual([]);
+    }
+    expect(dataAndIndexes(output)).toEqual(dataAndIndexes(input));
+    expect((await tags(output)).title).toBe('New');
+    expect(await updateBuffer(output, { title: 'New' })).toEqual(output);
+  });
+
   it('keeps no-op writes byte-identical and honors explicit padding', async () => {
     const input = await fixture();
     expect(Buffer.from(await updateBuffer(input, {}))).toEqual(input);
@@ -713,6 +734,7 @@ describe('WMA / ASF metadata writing', () => {
       expect((await parseFile(file)).common.title).toBe('New');
       const inPlace = await updateFile(file, { title: 'In place' }, { atomic: false });
       expect(inPlace.atomic).toBe(false);
+      expect(inPlace.paddingBytes).toBe(0);
       expect((await parseFile(file)).common.title).toBe('In place');
       expect(dataAndIndexes(await fs.readFile(file))).toEqual(dataAndIndexes(input));
     } finally {
@@ -756,7 +778,10 @@ describe('WMA / ASF metadata writing', () => {
     await expect(updateBuffer(input, { chapters: [] })).rejects.toBeInstanceOf(UnsupportedFeatureError);
     await expect(updateBuffer(input, { movementTotal: 2 })).rejects.toBeInstanceOf(UnsupportedFeatureError);
     await expect(updateBuffer(input, {}, { replaceId3: true })).rejects.toBeInstanceOf(UnsupportedFeatureError);
-    await expect(updateBuffer(input, {}, { stripFlacId3: true })).rejects.toBeInstanceOf(UnsupportedFeatureError);
+    // An option for FLAC only is ignored
+    expect(await updateBuffer(input, { title: 'Title' }, { stripFlacId3: true })).toEqual(
+      await updateBuffer(input, { title: 'Title' })
+    );
     for (const padding of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
       await expect(updateBuffer(input, {}, { padding })).rejects.toBeInstanceOf(InvalidPatchError);
     }
@@ -911,7 +936,9 @@ describe('WMA / ASF metadata writing', () => {
       },
       close: async () => undefined
     } as ByteSource;
-    await expect(buildAsfUpdate(source, { title: 'New' }, {})).rejects.toBeInstanceOf(UnsupportedFeatureError);
+    await expect(buildAsfUpdate(source, { title: 'New' }, { padding: 8192 })).rejects.toBeInstanceOf(
+      UnsupportedFeatureError
+    );
   });
 
   it('keeps a trailing Index Object as it is: its offsets are relative to the first data packet', async () => {

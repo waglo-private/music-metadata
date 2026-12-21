@@ -1,126 +1,100 @@
+import { isSingleton } from '../../common/GenericTagTypes.js';
 import { VorbisMovement } from '../../common/VorbisMovement.js';
+import { isLrc } from '../../lrc/LyricsParser.js';
+import { chapterKey } from '../../ogg/vorbis/VorbisChapters.js';
+import { vorbisTagMap } from '../../ogg/vorbis/VorbisTagMapper.js';
+import type { ICommonTagsResult } from '../../type.js';
 import { InvalidPatchError } from '../core/errors.js';
-import { lyricsToLrc, normalizeLyrics } from '../core/lyrics.js';
+import { matchSources, normalizeLyrics, vorbisLrc } from '../core/lyrics.js';
 import { normalizeComments, normalizeNumberPair, numberValue, textValues } from '../core/patch.js';
 import type { TextPatch } from '../core/types.js';
+import { makeChapterComments } from '../vorbis/chapters.js';
 import type { VorbisComment, VorbisFields } from '../vorbis/comment.js';
 import type { InternalPatch } from './common.js';
-import { COMMON_FIELDS, commonText, EXTRA_COMMON_FIELDS, structuredText } from './common.js';
+import { commonText, structuredText } from './common.js';
+import { EXTRA_COMMON_FIELDS, textFieldName } from './fields.js';
 
-type TextPatchKey =
-  | 'notes'
-  | 'barcode'
-  | 'releaseCountry'
-  | 'asin'
-  | 'albumArtistSort'
-  | 'artistSort'
-  | 'script'
-  | 'releaseStatus'
-  | 'releaseType'
-  | 'acoustId'
-  | 'title'
-  | 'artist'
-  | 'artists'
-  | 'albumArtist'
-  | 'albumArtists'
-  | 'album'
-  | 'date'
-  | 'originalDate'
-  | 'releaseDate'
-  | 'genres'
-  | 'composers'
-  | 'lyricists'
-  | 'writers'
-  | 'conductors'
-  | 'remixers'
-  | 'arrangers'
-  | 'engineers'
-  | 'producers'
-  | 'mixers'
-  | 'technicians'
-  | 'labels'
-  | 'catalogNumber'
-  | 'isrcs'
-  | 'copyright'
-  | 'media'
-  | 'mood'
-  | 'grouping'
-  | 'subtitles'
-  | 'website'
-  | 'mbRecordingId'
-  | 'mbReleaseTrackId'
-  | 'mbReleaseId'
-  | 'mbArtistId'
-  | 'mbAlbumArtistId'
-  | 'mbReleaseGroupId'
-  | 'mbWorkId'
-  | 'replayGainTrackGain'
-  | 'replayGainTrackPeak'
-  | 'replayGainAlbumGain'
-  | 'replayGainAlbumPeak';
+/** Vorbis Comment field name. */
+const fieldName = textFieldName(vorbisTagMap, {
+  albumArtist: 'ALBUMARTIST',
+  artists: 'ARTISTS',
+  albumArtists: 'ALBUMARTISTS',
+  date: 'DATE',
+  originalDate: 'ORIGINALDATE',
+  genres: 'GENRE',
+  labels: 'LABEL',
+  catalogNumber: 'CATALOGNUMBER',
+  releaseCountry: 'RELEASECOUNTRY',
+  acoustIdFingerprint: 'ACOUSTID_FINGERPRINT',
+  musicIpFingerprint: 'MUSICIP_FINGERPRINT'
+});
 
-interface TextFieldMapping {
-  /** Patch property name. */
-  patch: TextPatchKey;
-  /** Vorbis Comment field name. */
-  field: string;
-  /** Whether repeated values are allowed. */
-  multiple: boolean;
-}
+/** Patch property names, in the order in which new fields are written. */
+const textFields = [
+  'notes',
+  'barcode',
+  'releaseCountry',
+  'asin',
+  'albumArtistSort',
+  'artistSort',
+  'script',
+  'releaseStatus',
+  'releaseType',
+  'acoustId',
+  'title',
+  'artist',
+  'artists',
+  'albumArtist',
+  'albumArtists',
+  'album',
+  'date',
+  'originalDate',
+  'releaseDate',
+  'recordingDate',
+  'genres',
+  'composers',
+  'lyricists',
+  'writers',
+  'conductors',
+  'remixers',
+  'arrangers',
+  'engineers',
+  'producers',
+  'mixers',
+  'technicians',
+  'labels',
+  'catalogNumber',
+  'isrcs',
+  'copyright',
+  'media',
+  'mood',
+  'grouping',
+  'subtitles',
+  'website',
+  'mbRecordingId',
+  'mbReleaseTrackId',
+  'mbReleaseId',
+  'mbArtistId',
+  'mbAlbumArtistId',
+  'mbReleaseGroupId',
+  'mbWorkId',
+  'replayGainTrackGain',
+  'replayGainTrackPeak',
+  'replayGainAlbumGain',
+  'replayGainAlbumPeak'
+] as const;
 
-const TEXT_FIELDS: readonly TextFieldMapping[] = [
-  { patch: 'notes', field: 'NOTES', multiple: true },
-  { patch: 'barcode', field: 'BARCODE', multiple: false },
-  { patch: 'releaseCountry', field: 'RELEASECOUNTRY', multiple: false },
-  { patch: 'asin', field: 'ASIN', multiple: false },
-  { patch: 'albumArtistSort', field: 'ALBUMARTISTSORT', multiple: false },
-  { patch: 'artistSort', field: 'ARTISTSORT', multiple: false },
-  { patch: 'script', field: 'SCRIPT', multiple: false },
-  { patch: 'releaseStatus', field: 'RELEASESTATUS', multiple: false },
-  { patch: 'releaseType', field: 'RELEASETYPE', multiple: true },
-  { patch: 'acoustId', field: 'ACOUSTID_ID', multiple: false },
-
-  { patch: 'title', field: 'TITLE', multiple: false },
-  { patch: 'artist', field: 'ARTIST', multiple: false },
-  { patch: 'artists', field: 'ARTISTS', multiple: true },
-  { patch: 'albumArtist', field: 'ALBUMARTIST', multiple: false },
-  { patch: 'albumArtists', field: 'ALBUMARTISTS', multiple: true },
-  { patch: 'album', field: 'ALBUM', multiple: false },
-  { patch: 'date', field: 'DATE', multiple: false },
-  { patch: 'originalDate', field: 'ORIGINALDATE', multiple: false },
-  { patch: 'releaseDate', field: 'RELEASEDATE', multiple: false },
-  { patch: 'genres', field: 'GENRE', multiple: true },
-  { patch: 'composers', field: 'COMPOSER', multiple: true },
-  { patch: 'lyricists', field: 'LYRICIST', multiple: true },
-  { patch: 'writers', field: 'WRITER', multiple: true },
-  { patch: 'conductors', field: 'CONDUCTOR', multiple: true },
-  { patch: 'remixers', field: 'REMIXER', multiple: true },
-  { patch: 'arrangers', field: 'ARRANGER', multiple: true },
-  { patch: 'engineers', field: 'ENGINEER', multiple: true },
-  { patch: 'producers', field: 'PRODUCER', multiple: true },
-  { patch: 'mixers', field: 'MIXER', multiple: true },
-  { patch: 'technicians', field: 'TECHNICIAN', multiple: true },
-  { patch: 'labels', field: 'LABEL', multiple: true },
-  { patch: 'catalogNumber', field: 'CATALOGNUMBER', multiple: true },
-  { patch: 'isrcs', field: 'ISRC', multiple: true },
-  { patch: 'copyright', field: 'COPYRIGHT', multiple: false },
-  { patch: 'media', field: 'MEDIA', multiple: false },
-  { patch: 'mood', field: 'MOOD', multiple: false },
-  { patch: 'grouping', field: 'GROUPING', multiple: false },
-  { patch: 'subtitles', field: 'SUBTITLE', multiple: true },
-  { patch: 'website', field: 'WEBSITE', multiple: false },
-  { patch: 'mbRecordingId', field: 'MUSICBRAINZ_TRACKID', multiple: false },
-  { patch: 'mbReleaseTrackId', field: 'MUSICBRAINZ_RELEASETRACKID', multiple: false },
-  { patch: 'mbReleaseId', field: 'MUSICBRAINZ_ALBUMID', multiple: false },
-  { patch: 'mbArtistId', field: 'MUSICBRAINZ_ARTISTID', multiple: true },
-  { patch: 'mbAlbumArtistId', field: 'MUSICBRAINZ_ALBUMARTISTID', multiple: true },
-  { patch: 'mbReleaseGroupId', field: 'MUSICBRAINZ_RELEASEGROUPID', multiple: false },
-  { patch: 'mbWorkId', field: 'MUSICBRAINZ_WORKID', multiple: false },
-  { patch: 'replayGainTrackGain', field: 'REPLAYGAIN_TRACK_GAIN', multiple: false },
-  { patch: 'replayGainTrackPeak', field: 'REPLAYGAIN_TRACK_PEAK', multiple: false },
-  { patch: 'replayGainAlbumGain', field: 'REPLAYGAIN_ALBUM_GAIN', multiple: false },
-  { patch: 'replayGainAlbumPeak', field: 'REPLAYGAIN_ALBUM_PEAK', multiple: false }
-];
+/** Fields which the parser reads into a common field, next to the field which is written for it. */
+const readAliases = {
+  albumArtist: ['ALBUM ARTIST'],
+  date: ['DISCOGS_RELEASED'],
+  originalDate: ['DISCOGS_DATE'],
+  lyrics: ['UNSYNCEDLYRICS'],
+  genres: ['STYLE'],
+  labels: ['ORGANIZATION', 'PUBLISHER', 'DISCOGS_LABEL'],
+  catalogNumber: ['DISCOGS_CATALOG', 'CATALOGID'],
+  releaseCountry: ['DISCOGS_COUNTRY']
+} as const;
 
 export interface VorbisPatchOptions {
   /**
@@ -142,6 +116,15 @@ export function applyVorbisPatch(
   options: VorbisPatchOptions = {}
 ): VorbisFields {
   const comments = fields.comments.map(comment => ({ ...comment }));
+  // A changed or removed field would read back from these fields.
+  // They are removed first.
+  for (const [key, aliases] of Object.entries(readAliases)) {
+    if (patch[key as keyof typeof readAliases] !== undefined) {
+      for (const alias of aliases) {
+        removeField(comments, alias);
+      }
+    }
+  }
   for (const key of EXTRA_COMMON_FIELDS) {
     if (patch[key] !== undefined && key !== 'movement') {
       if (key === 'acoustIdFingerprint') {
@@ -155,12 +138,12 @@ export function applyVorbisPatch(
           }
         }
       }
-      setField(comments, COMMON_FIELDS[key].vorbis, commonText(patch[key], key));
+      setField(comments, fieldName(key), commonText(patch[key], key));
     }
   }
 
-  for (const [key, value] of Object.entries(structuredText(patch))) {
-    setField(comments, COMMON_FIELDS[key as keyof typeof COMMON_FIELDS].vorbis, value === null ? null : [value]);
+  for (const [key, value] of Object.entries(structuredText(patch, 'plain'))) {
+    setField(comments, fieldName(key as keyof ICommonTagsResult), value === null ? null : [value]);
   }
   if (patch['performer:instrument'] !== undefined) {
     removeField(comments, 'PERFORMER');
@@ -194,10 +177,20 @@ export function applyVorbisPatch(
     } else {
       // A single LYRICS field cannot hold plain text and synchronized text at
       // the same time; synchronized lines take precedence.
+      // LRC text which is stored already is written as it is, with its own time tags and spacing
+      const stored = matchSources(
+        lyrics,
+        comments
+          .filter(comment => comment.key.toUpperCase() === 'LYRICS' && isLrc(comment.value))
+          .map(comment => ({ text: comment.value }))
+      );
       setField(
         comments,
         'LYRICS',
-        lyrics.map(entry => (entry.syncText.length > 0 ? lyricsToLrc(entry) : (entry.text ?? '')))
+        lyrics.map(
+          (entry, index) =>
+            stored.get(index)?.text ?? (entry.syncText.length > 0 ? vorbisLrc(entry) : (entry.text ?? ''))
+        )
       );
     }
   }
@@ -210,23 +203,15 @@ export function applyVorbisPatch(
     removeField(comments, 'DISCOGS_ALBUM_ARTISTS');
   }
 
-  for (const mapping of TEXT_FIELDS) {
-    const value = patch[mapping.patch];
-    if (value === undefined) {
-      continue;
+  for (const key of textFields) {
+    const values = textValues(patch[key] as TextPatch | undefined);
+    if (values !== undefined) {
+      // The common tag definition determines whether repeated values are allowed.
+      if (values && values.length > 1 && isSingleton(key)) {
+        throw new InvalidPatchError(`${key} accepts a single value`);
+      }
+      setField(comments, fieldName(key), values);
     }
-    const values = textValues(value as TextPatch);
-    if (values === undefined) {
-      continue;
-    }
-    if (values === null) {
-      removeField(comments, mapping.field);
-      continue;
-    }
-    if (!mapping.multiple && values.length > 1) {
-      throw new InvalidPatchError(`${String(mapping.patch)} accepts a single value`);
-    }
-    setField(comments, mapping.field, values);
   }
 
   if (patch.rating !== undefined) {
@@ -251,68 +236,21 @@ export function applyVorbisPatch(
 
   const commentsPatch = normalizeComments(patch.comments);
   if (commentsPatch !== undefined) {
-    if (commentsPatch === null || commentsPatch.length === 0) {
-      removeField(comments, 'COMMENT');
-    } else {
-      setField(
-        comments,
-        'COMMENT',
-        commentsPatch.map(comment => comment.text ?? '')
-      );
-    }
+    setField(comments, 'COMMENT', commentsPatch?.map(comment => comment.text ?? '') ?? null);
   }
 
   const bpm = numberValue(patch.bpm);
   if (bpm !== undefined) {
-    if (bpm === null) {
-      removeField(comments, 'BPM');
-    } else {
-      setField(comments, 'BPM', [String(bpm)]);
-    }
+    setField(comments, 'BPM', bpm === null ? null : [String(bpm)]);
   }
 
   const originalYear = numberValue(patch.originalYear);
   if (originalYear !== undefined) {
-    if (originalYear === null) {
-      removeField(comments, 'ORIGINALYEAR');
-    } else {
-      setField(comments, 'ORIGINALYEAR', [String(Math.trunc(originalYear))]);
-    }
+    setField(comments, 'ORIGINALYEAR', originalYear === null ? null : [String(Math.trunc(originalYear))]);
   }
 
-  const track = normalizeNumberPair(patch.track, 'track');
-  if (track !== undefined) {
-    if (track === null) {
-      removeField(comments, 'TRACKNUMBER');
-      removeField(comments, 'TRACKTOTAL');
-      removeField(comments, 'TOTALTRACKS');
-    } else {
-      if (track.no !== undefined) {
-        setField(comments, 'TRACKNUMBER', track.no === null ? null : [String(track.no)]);
-      }
-      if (track.of !== undefined) {
-        setField(comments, 'TRACKTOTAL', track.of === null ? null : [String(track.of)]);
-        setField(comments, 'TOTALTRACKS', track.of === null ? null : [String(track.of)]);
-      }
-    }
-  }
-
-  const disk = normalizeNumberPair(patch.disk, 'disk');
-  if (disk !== undefined) {
-    if (disk === null) {
-      removeField(comments, 'DISCNUMBER');
-      removeField(comments, 'DISCTOTAL');
-      removeField(comments, 'TOTALDISCS');
-    } else {
-      if (disk.no !== undefined) {
-        setField(comments, 'DISCNUMBER', disk.no === null ? null : [String(disk.no)]);
-      }
-      if (disk.of !== undefined) {
-        setField(comments, 'DISCTOTAL', disk.of === null ? null : [String(disk.of)]);
-        setField(comments, 'TOTALDISCS', disk.of === null ? null : [String(disk.of)]);
-      }
-    }
-  }
+  applyNumberPair(comments, normalizeNumberPair(patch.track, 'track'), 'TRACKNUMBER', ['TRACKTOTAL', 'TOTALTRACKS']);
+  applyNumberPair(comments, normalizeNumberPair(patch.disk, 'disk'), 'DISCNUMBER', ['DISCTOTAL', 'TOTALDISCS']);
 
   // Ogg supplies pictures as base64 comments and FLAC writes native PICTURE
   // blocks. Remove all artwork fields when the caller explicitly updates
@@ -325,6 +263,18 @@ export function applyVorbisPatch(
       for (const comment of options.pictureComments) {
         comments.push(comment);
       }
+    }
+  }
+
+  if (patch.chapters !== undefined) {
+    const chapterComments = makeChapterComments(patch.chapters ?? []);
+    for (let index = comments.length - 1; index >= 0; index--) {
+      if (chapterKey.test(comments[index].key)) {
+        comments.splice(index, 1);
+      }
+    }
+    for (const comment of chapterComments) {
+      comments.push(comment);
     }
   }
 
@@ -352,28 +302,21 @@ export function applyVorbisPatch(
     }
   }
 
-  // Keep track total aliases consistent when native overrides one of them.
-  // If native explicitly set TRACKTOTAL or TOTALTRACKS, ensure the other matches.
-  // If neither was explicitly set via native but common patch provided a total,
-  // both will already be consistent from the common patch logic above.
+  // Keep the total aliases consistent when native overrides one of them: the alias native sets takes precedence
   const nativeKeys =
-    patch.native && typeof patch.native === 'object' ? new Set(Object.keys(patch.native)) : new Set<string>();
-  if (nativeKeys.has('TRACKTOTAL') || nativeKeys.has('TOTALTRACKS')) {
-    const trackTotalValue = findFieldValue(comments, 'TRACKTOTAL');
-    const totalTracksValue = findFieldValue(comments, 'TOTALTRACKS');
-    const resolvedValue = trackTotalValue ?? totalTracksValue;
-    if (resolvedValue !== undefined) {
-      setField(comments, 'TRACKTOTAL', resolvedValue === null ? null : [resolvedValue]);
-      setField(comments, 'TOTALTRACKS', resolvedValue === null ? null : [resolvedValue]);
-    }
-  }
-  if (nativeKeys.has('DISCTOTAL') || nativeKeys.has('TOTALDISCS')) {
-    const discTotalValue = findFieldValue(comments, 'DISCTOTAL');
-    const totalDiscsValue = findFieldValue(comments, 'TOTALDISCS');
-    const resolvedValue = discTotalValue ?? totalDiscsValue;
-    if (resolvedValue !== undefined) {
-      setField(comments, 'DISCTOTAL', resolvedValue === null ? null : [resolvedValue]);
-      setField(comments, 'TOTALDISCS', resolvedValue === null ? null : [resolvedValue]);
+    patch.native && typeof patch.native === 'object'
+      ? new Set(Object.keys(patch.native).map(key => key.toUpperCase()))
+      : new Set<string>();
+  for (const aliases of [
+    ['TRACKTOTAL', 'TOTALTRACKS'],
+    ['DISCTOTAL', 'TOTALDISCS']
+  ]) {
+    const source = aliases.find(alias => nativeKeys.has(alias));
+    if (source !== undefined) {
+      const value = findFieldValue(comments, source);
+      for (const alias of aliases) {
+        setField(comments, alias, value == null ? null : [value]);
+      }
     }
   }
 
@@ -388,6 +331,48 @@ export function applyVorbisPatch(
   return { vendor: fields.vendor, comments };
 }
 
+/**
+ * Write a number and its total, each to its own field.
+ * A number field can hold the total as well, as `1/10`: the part which the patch leaves is kept, in its own field.
+ */
+function applyNumberPair(
+  comments: VorbisComment[],
+  pair: ReturnType<typeof normalizeNumberPair>,
+  numberField: string,
+  totalFields: readonly string[]
+): void {
+  if (pair === undefined) {
+    return;
+  }
+  if (pair === null) {
+    for (const field of [numberField, ...totalFields]) {
+      removeField(comments, field);
+    }
+    return;
+  }
+  const stored = findFieldValue(comments, numberField);
+  const separator = stored?.indexOf('/') ?? -1;
+  let no: number | string | null | undefined = pair.no;
+  let of: number | string | null | undefined = pair.of;
+  if (stored != null && separator >= 0) {
+    // The combined field is split: what the patch does not change, is written as it was
+    if (no === undefined) {
+      no = stored.slice(0, separator).trim() || null;
+    }
+    if (of === undefined && totalFields.every(field => findFieldValue(comments, field) === undefined)) {
+      of = stored.slice(separator + 1).trim() || null;
+    }
+  }
+  if (no !== undefined) {
+    setField(comments, numberField, no === null ? null : [String(no)]);
+  }
+  if (of !== undefined) {
+    for (const field of totalFields) {
+      setField(comments, field, of === null ? null : [String(of)]);
+    }
+  }
+}
+
 function findFieldValue(comments: VorbisComment[], key: string): string | null | undefined {
   const upper = key.toUpperCase();
   for (const comment of comments) {
@@ -399,42 +384,24 @@ function findFieldValue(comments: VorbisComment[], key: string): string | null |
 }
 
 function setField(comments: VorbisComment[], key: string, values: readonly string[] | null): void {
-  const upper = key.toUpperCase();
-  let firstIndex = -1;
-  for (let index = comments.length - 1; index >= 0; index--) {
-    const comment = comments[index];
-    if (comment !== undefined && comment.key.toUpperCase() === upper) {
-      firstIndex = index;
-    }
+  const insertAt = removeField(comments, key);
+  if (values?.length) {
+    comments.splice(insertAt, 0, ...values.map(value => ({ key, value })));
   }
-
-  if (firstIndex >= 0) {
-    comments.splice(firstIndex, 1);
-  }
-  for (let index = comments.length - 1; index >= 0; index--) {
-    const comment = comments[index];
-    if (comment !== undefined && comment.key.toUpperCase() === upper) {
-      comments.splice(index, 1);
-    }
-  }
-
-  if (values === null || values.length === 0) {
-    return;
-  }
-
-  const insertAt = firstIndex >= 0 ? Math.min(firstIndex, comments.length) : comments.length;
-  const newComments = values.map(value => ({ key, value }));
-  comments.splice(insertAt, 0, ...newComments);
 }
 
-function removeField(comments: VorbisComment[], key: string): void {
+/** Return the first removed position, or the end of the list for a new field. */
+function removeField(comments: VorbisComment[], key: string): number {
   const upper = key.toUpperCase();
+  let first = comments.length;
   for (let index = comments.length - 1; index >= 0; index--) {
     const comment = comments[index];
     if (comment !== undefined && comment.key.toUpperCase() === upper) {
+      first = index;
       comments.splice(index, 1);
     }
   }
+  return first;
 }
 
 function validateFieldName(key: string): void {

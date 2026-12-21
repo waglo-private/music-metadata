@@ -1,5 +1,5 @@
 import { UINT32_LE } from 'token-types';
-import { apev2TagMap } from '../../apev2/APEv2TagMapper.js';
+import { apev2ReservedCommentDescriptors, apev2TagMap } from '../../apev2/APEv2TagMapper.js';
 import { DescriptorParser } from '../../apev2/APEv2Token.js';
 import { CommonTagMapper } from '../../common/GenericTagMapper.js';
 import { concatBytes, decodeAscii, decodeUtf8, encodeUtf8, readUInt32LE } from '../core/bytes.js';
@@ -11,19 +11,16 @@ import type { ByteSource } from '../core/source.shared.js';
 import type { WriteOptions } from '../core/types.js';
 import type { InternalPatch } from '../mapping/common.js';
 import { commonText, structuredText } from '../mapping/common.js';
+import { nativeAliases } from '../mapping/fields.js';
 
 const MAX_TAG_BYTES = 64 * 1024 * 1024;
 const MAX_ITEMS = 100_000;
+const MAX_NUMBER_VALUES = 1000;
 const HAS_HEADER = 0x80000000;
 const IS_HEADER = 0x20000000;
 const FRONT = 'Cover Art (Front)';
 const BACK = 'Cover Art (Back)';
-const aliases = new Map<string, string[]>();
-for (const [key, field] of Object.entries(apev2TagMap)) {
-  if (field !== undefined) {
-    aliases.set(field, [...(aliases.get(field) ?? []), key]);
-  }
-}
+const aliases = nativeAliases(apev2TagMap);
 aliases.set('track', aliases.get('trackNumber') ?? ['Track']);
 aliases.set('disk', aliases.get('discNumber') ?? ['Disc']);
 
@@ -60,7 +57,7 @@ export async function buildApeUpdate(
   options: WriteOptions,
   format: 'ape' | 'wv' | 'mpc'
 ): Promise<{ chunks: WriteChunk[]; paddingBytes: number }> {
-  if (options.padding !== undefined || options.replaceId3 || options.stripFlacId3) {
+  if (options.padding !== undefined || options.replaceId3) {
     throw new UnsupportedFeatureError('APEv2 does not support padding or ID3 options');
   }
   if (decodeAscii(await source.read(0, 3)) === 'ID3') {
@@ -86,9 +83,131 @@ export async function buildApeUpdate(
   };
 }
 
-async function readTag(source: ByteSource): Promise<Tag> {
+/**
+ * A trailing APEv2 tag of an MPEG or ADTS AAC file takes precedence over its ID3v2 tag when the file is read.
+ * Remove the items of the fields which the patch sets or clears, so that the written ID3v2 tag applies.
+ * @returns The replacement of a byte range and the patch to write to ID3v2, or undefined when there is no supported
+ *   APEv2 tag or it is not affected
+ */
+export async function buildShadowedApeUpdate(
+  source: ByteSource,
+  patch: InternalPatch
+): Promise<{ start: number; end: number; metadata: Uint8Array; patch: InternalPatch } | undefined> {
+  let tag: Tag;
+  try {
+    tag = await readTag(source, true);
+  } catch (error) {
+    if (error instanceof InvalidFileError || error instanceof UnsupportedFeatureError) {
+      // Not a tag this writer can rewrite: leave it as it is.
+      return;
+    }
+    throw error;
+  }
+  const completed: InternalPatch = { ...patch };
+  const untouched = new Set<string>();
+  for (const field of ['track', 'disk', 'movementIndex'] as const) {
+    const pair = normalizeNumberPair(patch[field], field);
+    if (!pair) {
+      continue;
+    }
+    if (pair.no === undefined && pair.of === undefined) {
+      untouched.add(field);
+      continue;
+    }
+    // The half of a number pair which is not patched is the one of the item which is removed, if that holds one.
+    if (pair.no !== undefined && pair.of !== undefined) {
+      continue;
+    }
+    const existing = existingNumberPair(tag.items, field);
+    completed[field] = {
+      no: pair.no === undefined ? (existing?.no ?? undefined) : pair.no,
+      of: pair.of === undefined ? (existing?.of ?? undefined) : pair.of
+    };
+  }
+  let changed = false;
+  for (const [field, value] of Object.entries(patch)) {
+    if (field === 'native' || value === undefined || untouched.has(field)) {
+      continue;
+    }
+    const keys =
+      field === 'movementIndex'
+        ? ['movementNumber', 'movementTotal'].flatMap(aliasesOf)
+        : field === 'rating'
+          ? ratingKeys(tag.items)
+          : field === 'comments'
+            ? commentKeys(tag.items)
+            : aliasesOf(field);
+    for (const key of keys) {
+      const item = tag.items.get(key.toUpperCase());
+      if (!item) {
+        continue;
+      }
+      if (tag.readOnly || item.flags & 1) {
+        throw new UnsupportedFeatureError(
+          `Cannot remove read-only APEv2 item which overrides the ID3 tag: ${item.key}`
+        );
+      }
+      tag.items.delete(key.toUpperCase());
+      changed = true;
+    }
+  }
+  return changed ? { start: tag.start, end: tag.end, metadata: serializeTag(tag.items), patch: completed } : undefined;
+}
+
+/** Number and total of a text number pair, as the reader derives them; undefined when the tag does not hold it. */
+function existingNumberPair(
+  items: Map<string, Item>,
+  field: 'track' | 'disk' | 'movementIndex'
+): { no: number | null; of: number | null } | undefined {
+  const keys = aliasesOf(field === 'movementIndex' ? 'movementNumber' : field).map(key => key.toUpperCase());
+  const total = field === 'movementIndex' ? items.get('MOVEMENTTOTAL') : undefined;
+  // Like the reader: text items in the order of the tag, each of their values on its own.
+  const found = [...items.values()].filter(
+    item => (item === total || keys.includes(item.key.toUpperCase())) && (item.flags & 6) === 0
+  );
+  if (found.length === 0) {
+    return;
+  }
+  const existing: { no: number | null; of: number | null } = { no: null, of: null };
+  for (const item of found) {
+    const bytes = itemBytes(item);
+    // Bound the values before they are split.
+    let separators = 0;
+    for (const byte of bytes) {
+      if (byte === 0 && ++separators >= MAX_NUMBER_VALUES) {
+        throw new UnsupportedFeatureError(`Too many values in APEv2 item: ${item.key}`);
+      }
+    }
+    for (const value of decodeUtf8(bytes).split('\0')) {
+      if (item === total) {
+        existing.of = CommonTagMapper.toIntOrNull(value) ?? existing.of;
+      } else {
+        // The last number applies, and the first total which a number holds.
+        const pair = CommonTagMapper.normalizeTrack(value);
+        existing.no = pair.no ?? existing.no;
+        existing.of ??= pair.of;
+      }
+    }
+  }
+  return existing;
+}
+
+function aliasesOf(field: string): string[] {
+  return aliases.get(field) ?? [];
+}
+
+/**
+ * @param lenient Read what the parser reads as well: APEv1, an item count which exceeds the items, item flags
+ *   which are not defined, reserved bytes which are set, and a header which differs from the footer.
+ *   The tag is written as APEv2, with its items as they are.
+ */
+async function readTag(source: ByteSource, lenient = false): Promise<Tag> {
   let end = source.size;
-  if (end >= 128 && decodeAscii(await source.read(end - 128, 3)) === 'TAG') {
+  if (
+    end >= 128 &&
+    decodeAscii(await source.read(end - 128, 3)) === 'TAG' &&
+    !(await endsInApeTag(source, 128, lenient))
+  ) {
     end -= 128;
   }
   const tag: Tag = { start: end, end, readOnly: false, items: new Map() };
@@ -99,7 +218,7 @@ async function readTag(source: ByteSource): Promise<Tag> {
   if (decodeAscii(footer.subarray(0, 8)) !== 'APETAGEX') {
     return tag;
   }
-  const { size, count, flags } = validateFooter(footer, false);
+  const { size, count, flags } = validateFooter(footer, false, lenient);
   if (size > end) {
     throw new InvalidFileError('APEv2 tag extends before the file');
   }
@@ -111,9 +230,16 @@ async function readTag(source: ByteSource): Promise<Tag> {
   }
   if (flags & HAS_HEADER) {
     const header = await source.read(tag.start, 32);
-    const parsed = validateFooter(header, true);
-    if (parsed.size !== size || parsed.count !== count || parsed.flags !== (flags | IS_HEADER) >>> 0) {
-      throw new InvalidFileError('APEv2 header and footer disagree');
+    if (lenient) {
+      // The parser reads the tag from its footer alone: only require that the header is there to be replaced.
+      if (decodeAscii(header.subarray(0, 8)) !== 'APETAGEX') {
+        throw new InvalidFileError('Missing APEv2 header');
+      }
+    } else {
+      const parsed = validateFooter(header, true);
+      if (parsed.size !== size || parsed.count !== count || parsed.flags !== (flags | IS_HEADER) >>> 0) {
+        throw new InvalidFileError('APEv2 header and footer disagree');
+      }
     }
   }
   // Bound allocation and item traversal before reading the payload.
@@ -121,12 +247,15 @@ async function readTag(source: ByteSource): Promise<Tag> {
   let offset = 0;
   for (let index = 0; index < count; index++) {
     const start = offset;
+    if (lenient && offset === payload.length) {
+      break;
+    }
     if (offset + 11 > payload.length) {
       throw new InvalidFileError('Truncated APEv2 item');
     }
     const length = readUInt32LE(payload, offset);
     const itemFlags = readUInt32LE(payload, offset + 4);
-    if (itemFlags & ~7) {
+    if (itemFlags & ~7 && !lenient) {
       throw new InvalidFileError('Invalid APEv2 item flags');
     }
     offset += 8;
@@ -162,11 +291,34 @@ async function readTag(source: ByteSource): Promise<Tag> {
   return tag;
 }
 
-function validateFooter(bytes: Uint8Array, header: boolean): { size: number; count: number; flags: number } {
+/**
+ * Whether the file ends in an APEv2 tag of at least `length` bytes.
+ * The last 128 bytes of a 131-byte tag start with the 'TAG' of its header's 'APETAGEX', like an ID3v1 tag.
+ */
+async function endsInApeTag(source: ByteSource, length: number, lenient = false): Promise<boolean> {
+  const footer = await source.read(source.size - 32, 32);
+  if (decodeAscii(footer.subarray(0, 8)) !== 'APETAGEX') {
+    return false;
+  }
+  try {
+    const { size, flags } = validateFooter(footer, false, lenient);
+    return size + (flags & HAS_HEADER ? 32 : 0) >= length;
+  } catch {
+    // An ID3v1 comment may hold the preamble.
+    return false;
+  }
+}
+
+function validateFooter(
+  bytes: Uint8Array,
+  header: boolean,
+  lenient = false
+): { size: number; count: number; flags: number } {
   if (decodeAscii(bytes.subarray(0, 8)) !== 'APETAGEX') {
     throw new InvalidFileError('Missing APEv2 header');
   }
-  if (readUInt32LE(bytes, 8) !== 2000) {
+  const version = readUInt32LE(bytes, 8);
+  if (version !== 2000 && !(lenient && version === 1000)) {
     throw new UnsupportedFeatureError('Only APEv2 version 2000 can be written');
   }
   const size = readUInt32LE(bytes, 12);
@@ -176,11 +328,11 @@ function validateFooter(bytes: Uint8Array, header: boolean): { size: number; cou
   if (
     Boolean(flags & IS_HEADER) !== header ||
     (flags & ~(HAS_HEADER | IS_HEADER | 1)) !== 0 ||
-    bytes.subarray(24).some(byte => byte !== 0)
+    (!lenient && bytes.subarray(24).some(byte => byte !== 0))
   ) {
     throw new InvalidFileError('Invalid APEv2 header/footer flags or reserved bytes');
   }
-  if (size < 32 || count > Math.floor((size - 32) / 11)) {
+  if (size < 32 || (!lenient && count > Math.floor((size - 32) / 11))) {
     throw new InvalidFileError('Invalid APEv2 tag size or item count');
   }
   if (size + (flags & HAS_HEADER ? 32 : 0) > MAX_TAG_BYTES || count > MAX_ITEMS) {
@@ -282,12 +434,26 @@ function applyPatch(items: Map<string, Item>, patch: InternalPatch): boolean {
       }
     }
   }
-  const structured = structuredText(patch);
+  const structured = structuredText(patch, 'mp3gain');
   for (const [field, value] of Object.entries(patch)) {
     if (field === 'native' || normalizedAliases.has(field)) {
       continue;
     }
     if (field === 'movementIndex' || value === undefined) {
+      continue;
+    }
+    if (field === 'rating') {
+      replace(ratingKeys(items));
+      for (const item of ratingItems(patch.rating)) {
+        replace([item.key], item);
+      }
+      continue;
+    }
+    if (field === 'comments') {
+      replace(commentKeys(items));
+      for (const item of commentItems(patch.comments)) {
+        replace([item.key], item);
+      }
       continue;
     }
     const keys = aliases.get(field);
@@ -347,8 +513,6 @@ function applyPatch(items: Map<string, Item>, patch: InternalPatch): boolean {
       const no = pair?.no !== undefined ? pair.no : existing.no;
       const of = pair?.of !== undefined ? pair.of : existing.of;
       values = pair === null || (no === null && of === null) ? null : [of === null ? String(no) : `${no ?? ''}/${of}`];
-    } else if (field === 'comments') {
-      values = normalizeComments(patch.comments)?.map(comment => comment.text ?? '') ?? null;
     } else if (field === 'lyrics') {
       values = normalizeLyrics(patch.lyrics)?.map(lyricsText) ?? null;
     } else {
@@ -381,6 +545,78 @@ function applyPatch(items: Map<string, Item>, patch: InternalPatch): boolean {
     }
   }
   return changed;
+}
+
+/** Keys of the rating items: RATING, and RATING:<source> */
+function ratingKeys(items: Map<string, Item>): string[] {
+  return [...items.values()].map(item => item.key).filter(key => /^RATING(:|$)/i.test(key));
+}
+
+/** Keys of the comment items: COMMENT, and COMMENT <descriptor>, but not the iTunes comments which are not read */
+function commentKeys(items: Map<string, Item>): string[] {
+  return [...items.values()]
+    .map(item => item.key)
+    .filter(
+      key =>
+        /^COMMENT( |$)/i.test(key) && !apev2ReservedCommentDescriptors.has(key.slice('COMMENT '.length).toUpperCase())
+    );
+}
+
+/**
+ * The comments as items: COMMENT <descriptor> holds the comments with that descriptor, as an ID3 comment frame,
+ * Comment the others. A descriptor which cannot be part of an item key, or is reserved, is not kept.
+ */
+function commentItems(value: InternalPatch['comments']): Item[] {
+  const groups = new Map<string, { key: string; values: string[] }>();
+  for (const comment of normalizeComments(value) ?? []) {
+    const descriptor = typeof comment.descriptor === 'string' ? comment.descriptor : '';
+    const key =
+      descriptor && validKey(`COMMENT ${descriptor}`) && !apev2ReservedCommentDescriptors.has(descriptor.toUpperCase())
+        ? `COMMENT ${descriptor}`
+        : 'Comment';
+    const group = groups.get(key.toUpperCase()) ?? { key, values: [] };
+    group.values.push(comment.text ?? '');
+    groups.set(key.toUpperCase(), group);
+  }
+  return [...groups.values()].flatMap(group => textItem(group.key, group.values) ?? []);
+}
+
+/**
+ * The ratings as items, as in a Vorbis comment: RATING:<source> holds a fraction, as MusicBrainz Picard writes it;
+ * RATING without a source holds a percentage.
+ */
+function ratingItems(value: InternalPatch['rating']): Item[] {
+  if (value !== null && !Array.isArray(value)) {
+    throw new InvalidPatchError('rating must be an array or null');
+  }
+  const items = new Map<string, Item>();
+  for (const entry of value ?? []) {
+    if (typeof entry !== 'object' || entry === null) {
+      throw new InvalidPatchError('Each rating must be an object');
+    }
+    const { rating, source } = entry;
+    if (rating === undefined) {
+      continue;
+    }
+    if (typeof rating !== 'number' || !Number.isFinite(rating) || rating < 0 || rating > 1) {
+      throw new InvalidPatchError('rating must be a number between 0 and 1');
+    }
+    if (source !== undefined && typeof source !== 'string') {
+      throw new InvalidPatchError('rating source must be a string');
+    }
+    const key = source ? `RATING:${source}` : 'RATING';
+    if (!validKey(key)) {
+      throw new InvalidPatchError(`Invalid APEv2 rating source: ${source}`);
+    }
+    if (items.has(key.toUpperCase())) {
+      throw new InvalidPatchError(`Duplicate rating source: ${source ?? '(none)'}`);
+    }
+    const item = textItem(key, [String(source ? rating : rating * 100)]);
+    if (item) {
+      items.set(key.toUpperCase(), item);
+    }
+  }
+  return [...items.values()];
 }
 
 function textItem(key: string, values: string[] | null | undefined): Item | undefined {

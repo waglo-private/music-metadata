@@ -1,11 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import { fromBuffer } from 'strtok3';
+import { fromBuffer, fromStream } from 'strtok3';
 import { describe, expect, it, vi } from 'vitest';
 import { detectImageType, detectMediaSignature, skipPostId3Zeros } from '../lib/common/MediaFileType.js';
 import { MetadataCollector } from '../lib/common/MetadataCollector.js';
-import { parseBlob, parseBuffer, parseStream } from '../lib/index.js';
+import { parseBlob, parseBuffer, parseFromTokenizer, parseStream } from '../lib/index.js';
 import { UnsupportedFileTypeError } from '../lib/ParseError.js';
+import { ParserFactory } from '../lib/ParserFactory.js';
 import type { ParserType } from '../lib/type.js';
 import { type ContainerFormat, detectFormat } from '../lib/write/core/detect.js';
 import { openSource } from '../lib/write/core/source.js';
@@ -41,6 +42,10 @@ const media: [ParserType, Uint8Array, ContainerFormat][] = [
   ['dsf', bytes('DSD '), 'unknown'],
   ['dsdiff', bytes('FRM8\0\0\0\0\0\0\0\0DSD '), 'unknown'],
   ['caf', bytes('caff'), 'unknown'],
+  ['amr', bytes('#!AMR\n'), 'unknown'],
+  ['amr', bytes('#!AMR-WB\n'), 'unknown'],
+  ['amr', bytes('#!AMR_MC1.0\n'), 'unknown'],
+  ['amr', bytes('#!AMR-WB_MC1.0\n'), 'unknown'],
   ['asf', hex('30 26 b2 75 8e 66 cf 11 a6 d9 00 aa 00 62 ce 6c'), 'asf'],
   ['matroska', hex('1a 45 df a3'), 'unknown'],
   ['mp4', ftyp('M4A '), 'mp4'],
@@ -180,7 +185,7 @@ describe('Local media signature detection', () => {
     expect(detectMediaSignature(data)).toBeUndefined();
   });
 
-  it.each(['', 'RIFF', 'RIFF\0\0\0\0AVI ', 'FORM\0\0\0\0ILBM', 'FRM8', 'ftyp', 'unknown'])(
+  it.each(['', 'RIFF', 'RIFF\0\0\0\0WEBP', 'FORM\0\0\0\0ILBM', 'FRM8', 'ftyp', 'unknown'])(
     'rejects unknown or incomplete input %j',
     value => {
       expect(detectMediaSignature(bytes(value))).toBeUndefined();
@@ -215,6 +220,56 @@ describe('Local media signature detection', () => {
     expect(detectMediaSignature(bytes('ID3'))).toBe('id3v2');
     expect(detectMediaSignature(bytes('APETAGEX'))).toBe('ape-tag');
     expect(detectMediaSignature(bytes('MAC '))).toBe('apev2');
+  });
+
+  it('resolves registered filename extensions and advertised MIME aliases', () => {
+    const factory = new ParserFactory();
+    for (const loader of factory.parsers) {
+      for (const extension of loader.extensions) {
+        expect(factory.findLoaderForExtension(`track${extension.toUpperCase()}`)).toBe(loader);
+        expect(factory.findLoaderForExtension(extension.slice(1))).toBe(loader);
+      }
+    }
+    for (const mime of factory.getSupportedMimeTypes()) {
+      expect(factory.findLoaderForContentType(`${mime}; charset=utf-8`)).toBeDefined();
+    }
+    expect(factory.findLoaderForContentType('audio/mp')).toBeUndefined();
+    expect(factory.findLoaderForContentType('audio/mpeg+other')).toBeUndefined();
+  });
+
+  it('falls back to the filename when an inconclusive MP4 has an unknown MIME hint', async () => {
+    const data = await readFile(new URL('./samples/mp4/aac-faststart.m4a', import.meta.url));
+    // An unknown first box keeps the original offsets but requires a format hint.
+    data.write('junk', 4, 'ascii');
+    expect(detectMediaSignature(data)).toBeUndefined();
+    const metadata = await parseBuffer(data, { path: 'track.M4V', mimeType: 'audio/mp' });
+    expect(metadata.format.codec).toContain('AAC');
+  });
+
+  it('accepts frozen options without adding private trailer state', async () => {
+    const options = Object.freeze({ duration: true });
+    const metadata = await parseBuffer(makeFlac(), undefined, options);
+    expect(metadata.format.container).toBe('FLAC');
+    expect(Reflect.ownKeys(options)).toEqual(['duration']);
+  });
+
+  it('isolates APE trailers when concurrent parses share caller options', async () => {
+    const inputs = ['First title', 'A different second title'].map(title => {
+      const item = Buffer.concat([Buffer.alloc(8), bytes(`Title\0${title}`)]);
+      item.writeUInt32LE(bytes(title).length, 0);
+      const footer = Buffer.alloc(32);
+      footer.write('APETAGEX');
+      footer.writeUInt32LE(2000, 8);
+      footer.writeUInt32LE(item.length + 32, 12);
+      footer.writeUInt32LE(1, 16);
+      return makeFlac({ audio: Buffer.concat([item, footer]), withVorbisComment: false });
+    });
+    const options = { duration: true };
+    const expected = await Promise.all(inputs.map(input => parseBuffer(input)));
+    const actual = await Promise.all(inputs.map(input => parseBuffer(input, undefined, options)));
+    expect(actual.map(metadata => metadata.common.title)).toEqual(['First title', 'A different second title']);
+    expect(actual.map(metadata => metadata.native)).toEqual(expected.map(metadata => metadata.native));
+    expect(Reflect.ownKeys(options)).toEqual(['duration']);
   });
 
   it('selects FLAC from its bytes with misleading filename and MIME type', async () => {
@@ -266,6 +321,29 @@ describe('Local media signature detection', () => {
     expect((await parseBuffer(input)).format.container).toBe(format.container);
     const stream = Readable.from([id3(), audio.subarray(0, 5), audio.subarray(5)], { objectMode: false });
     expect((await parseStream(stream)).format.container).toBe(format.container);
+  });
+
+  it.each(['buffer', 'stream'])('reuses the post-ID3 signature when %s input has no zero fill', async mode => {
+    const frame = Buffer.alloc(417);
+    frame.set([0xff, 0xfb, 0x90, 0]);
+    const input = Buffer.concat([id3(), bytes('Nonzero junk before the audio'), frame, frame, frame, frame]);
+    const tokenizer =
+      mode === 'buffer' ? fromBuffer(input) : await fromStream(Readable.from([input], { objectMode: false }));
+    const signaturePositions: number[] = [];
+    const peek = tokenizer.peekBuffer.bind(tokenizer);
+    vi.spyOn(tokenizer, 'peekBuffer').mockImplementation((buffer, options) => {
+      if (buffer.length === 16) {
+        signaturePositions.push(tokenizer.position);
+      }
+      return peek(buffer, options);
+    });
+    try {
+      const metadata = await parseFromTokenizer(tokenizer);
+      expect(metadata.format.container).toBe('MPEG');
+      expect(signaturePositions.filter(position => position === id3().length)).toHaveLength(1);
+    } finally {
+      await tokenizer.close();
+    }
   });
 
   it.each([11, 4097])('reads MPEG frames after %i undeclared zero bytes following ID3v2', async count => {

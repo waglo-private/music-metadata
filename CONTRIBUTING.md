@@ -4,7 +4,7 @@ For an overview of how the code is organised, see [doc/architecture.md](doc/arch
 
 ## Code style
 
-Biome is the source of truth for TypeScript formatting, import organization, and linting.
+Biome is the source of truth for TypeScript and JavaScript formatting, import organization, and linting.
 Use the version pinned in `package.json` and the settings in `biome.jsonc`.
 
 - Use two spaces, LF line endings, single quotes, and semicolons.
@@ -18,12 +18,37 @@ Run `nub run lint:ts` to check the result; CI runs this same check.
 Some rules, including missing braces, require manual changes or a reviewed rule-specific unsafe fix.
 Do not apply all unsafe fixes indiscriminately.
 
-Checks cover TypeScript in `lib`, `test`, and `doc-gen`, plus the Biome configuration itself.
+Checks cover TypeScript in `lib` and `test`, the scripts of the tag mapping viewer in `doc/mapping`, and the Biome configuration itself.
 Git-ignored files and generated declaration files are excluded so building does not change the lint input.
 Existing recommended-rule warnings remain advisory; the explicitly enabled style rules are errors.
 
 For editor integration, use the Biome extension with this workspace configuration and enable Biome formatting
 and import organization on save. Avoid configuring a second formatter for these TypeScript files.
+
+## Documentation
+
+Write README content as user-facing API and how-to documentation.
+Explain how to accomplish a task with concise examples, required options, and essential caveats.
+Keep detailed field semantics and edge cases in API/type documentation, and reference it rather than duplicating it in the README.
+Integrate additions with existing guidance and avoid repeating information.
+Avoid implementation narratives, test inventories, and changelog-style explanations in the README.
+
+### Tag mapping
+
+The [tag mapping viewer](https://borewit.github.io/music-metadata/doc/mapping/) shows which native tags are read into each common tag.
+`doc/mapping/generate.mjs` writes its `mapping.json` from the tag mappers of the compiled library; the file is not committed.
+The Pages workflow generates it and publishes the site from master on each push.
+When you add a common tag, describe it in `doc/mapping/descriptions.json`; a test checks that each common tag is described.
+
+To preview the viewer locally:
+
+```shell
+nub run compile-src:dev
+nub run build:mapping
+python3 -m http.server --directory doc
+```
+
+Then open <http://localhost:8000/mapping/>.
 
 ## Unit tests and fixtures
 
@@ -72,10 +97,10 @@ PR descriptions should state which issue is resolved. Leave test validation deta
 
 ## Checks
 
-Run `nub run compile:dev` to compile the source, tests, and documentation generator.
+Run `nub run compile:dev` to compile the source and tests.
 Run `nub run test` for the test suite and `nub run lint:md` for Markdown linting.
 
-Run `nub run build:test` for a clean development build of the source and tests, preserving documentation generator outputs.
+Run `nub run build:test` for a clean development build of the source and tests.
 Run `nub run test:compiled` to test an existing build without cleaning or recompiling it. CI uses this command to test
 the downloaded build artifacts on each runtime.
 
@@ -83,7 +108,7 @@ Run `nub run test-coverage` for a clean development build followed by coverage, 
 
 Run `nub run test:watch` to rebuild and rerun tests after changing TypeScript sources or compiler configuration.
 Each run cleans generated library and test files before compilation so deleted or renamed tests do not leave stale
-JavaScript behind. Documentation generator outputs are preserved.
+JavaScript behind.
 Generated JavaScript and declaration files do not trigger a rebuild.
 
 Use the Vitest integration in your editor with `vitest.config.ts` and the project root as the working directory. Reader and writer tests use Vitest assertions and share the same runner.

@@ -7,15 +7,14 @@ import { asfTagMap } from '../lib/asf/AsfTagMapper.js';
 import type { ICommonTagsResult, TagPatch } from '../lib/index.js';
 import { MediaFile, parseBuffer, parseFile, UnsupportedFeatureError, updateBuffer } from '../lib/index.js';
 import type { WriteResult } from '../lib/write/core/types.js';
-import { COMMON_FIELDS } from '../lib/write/mapping/common.js';
-import { completePatch } from './helpers/common-tags.js';
+import { COMMON_FIELDS, completePatch } from './helpers/common-tags.js';
 import { makeWav } from './helpers/wav.js';
 
 type Format = WriteResult['format'];
 type Field = keyof typeof completePatch;
 
 const allFields = Object.keys(completePatch) as Field[];
-const allAliases = ['replayGainTrackGainRatio', 'replayGainTrackPeakRatio'] as const;
+const allAliases = ['replayGainTrackGainRatio', 'replayGainTrackPeakRatio', 'publishers'] as const;
 
 const apeFields = [...new Set(Object.values(apev2TagMap).filter(field => field !== undefined))].map(String);
 const asfFields = [...new Set(Object.values(asfTagMap).filter(field => field !== undefined))].map(String);
@@ -68,6 +67,7 @@ const mp4Fields = [
   'originalDate',
   'originalYear',
   'releaseDate',
+  'recordingDate',
   'comments',
   'genres',
   'composers',
@@ -166,15 +166,13 @@ function caseFor(
 }
 
 const cases: readonly FormatCase[] = [
-  caseFor('flac', 'flac/Lavf.flac', 'audio/flac', allFields, ['publishers', 'description']),
-  caseFor('mp3', "mp3/MusicBrainz - Beth Hart - Sinner's Prayer [id3v2.4].V2.mp3", 'audio/mpeg', allFields, [
-    'publishers'
-  ]),
-  caseFor('aac', 'aac/adts-mpeg4-2.aac', 'audio/aac', allFields, ['publishers']),
-  caseFor('wav', 'wav/pcm16-fact.wav', 'audio/wav', allFields, ['publishers']),
-  caseFor('mp4', 'mp4/aac-faststart.m4a', 'audio/mp4', mp4Fields),
-  caseFor('ogg', 'ogg/generated-vorbis.ogg', 'audio/ogg', allFields, ['publishers', 'description']),
-  caseFor('ogg', 'ogg/generated-opus.opus', 'audio/ogg', allFields, ['publishers', 'description']),
+  caseFor('flac', 'flac/Lavf.flac', 'audio/flac', allFields),
+  caseFor('mp3', "mp3/MusicBrainz - Beth Hart - Sinner's Prayer [id3v2.4].V2.mp3", 'audio/mpeg', allFields),
+  caseFor('aac', 'aac/adts-mpeg4-2.aac', 'audio/aac', allFields),
+  caseFor('wav', 'wav/pcm16-fact.wav', 'audio/wav', allFields),
+  caseFor('mp4', 'mp4/aac-faststart.m4a', 'audio/mp4', [...mp4Fields, 'rating']),
+  caseFor('ogg', 'ogg/generated-vorbis.ogg', 'audio/ogg', allFields),
+  caseFor('ogg', 'ogg/generated-opus.opus', 'audio/ogg', allFields),
   caseFor('ape', 'ape/monkeysaudio-date.ape', 'audio/ape', [...apeFields, 'year', 'trackTotal', 'discTotal']),
   caseFor('wv', 'wavpack/unknown-count-multichannel.wv', 'audio/wavpack', [
     ...apeFields,
@@ -218,6 +216,9 @@ function actualValue(common: ICommonTagsResult, field: Field): unknown {
       return common.lyrics?.map(entry => entry.text);
     case 'comments':
       return common.comments?.map(entry => entry.text);
+    case 'rating':
+      // MP4 holds a rating without its source; write-tag-rating.test.ts checks the sources
+      return common.rating?.map(entry => entry.rating);
     default:
       return (common as unknown as Record<string, unknown>)[field];
   }
@@ -231,6 +232,8 @@ function normalizedExpected(field: Field): unknown {
       return patchLyrics.map(entry => entry.text);
     case 'comments':
       return patchComment.map(entry => entry.text);
+    case 'rating':
+      return completePatch.rating.map(entry => entry.rating);
     default:
       return expectedValue(field);
   }
@@ -312,6 +315,11 @@ it.each(aliasCases)('normalizes $field for $fixture', async ({ fixture, mimeType
       break;
     case 'replayGainTrackPeakRatio':
       expect(common.replayGainTrackPeak?.ratio).toBe(completePatch.replayGainTrackPeakRatio);
+      break;
+    case 'publishers':
+      // Deprecated: written and read as labels
+      expect(common.labels).toEqual(completePatch.publishers);
+      expect(common.publishers).toBeUndefined();
       break;
   }
 });
@@ -573,6 +581,51 @@ it.each(cases)('saves the editable common artist model without losing pending ed
   }
 });
 
+it('preserves loaded ID3v2.4 common chapters during unrelated MediaFile saves', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'mm-common-id3-chapters-'));
+  try {
+    const file = join(directory, 'chapters.mp3');
+    await writeFile(file, await readFile(new URL('./samples/mp3/id3v2.4-untitled-chapters.mp3', import.meta.url)));
+    const media = await MediaFile.open(file, { includeChapters: true });
+    const before = structuredClone(media.metadata.common.chapters);
+    expect(before).toHaveLength(4);
+    const nativeChapters = (metadata: typeof media.metadata) =>
+      Object.values(metadata.native)
+        .flat()
+        .filter(tag => tag.id === 'CHAP' || tag.id === 'CTOC');
+    const frames = nativeChapters(media.metadata);
+    media.metadata.common.lyrics = [{ text: 'Words', contentType: 1, timeStampFormat: 2, syncText: [] }];
+    for (const atomic of [true, false]) {
+      media.metadata.common.title = `Title (${atomic})`;
+      await media.save({ atomic });
+      const saved = await parseFile(file, { includeChapters: true });
+      expect(saved.common.title).toBe(media.metadata.common.title);
+      expect(saved.common.lyrics?.[0].text).toBe('Words');
+      expect(saved.common.chapters).toEqual(before);
+      expect(nativeChapters(saved)).toEqual(frames);
+    }
+    media.metadata.common.chapters![0].title = 'Edited chapter';
+    await media.save();
+    expect((await parseFile(file)).common.chapters).toEqual(media.metadata.common.chapters);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it.each(cases.filter(testCase => !['mp4', 'mp3', 'aac', 'wav', 'flac', 'ogg'].includes(testCase.format)))(
+  'rejects explicit common chapter writes and removals for $fixture',
+  async ({ fixture }) => {
+    const input = await inputFor(fixture);
+    const before = Buffer.from(input);
+    for (const chapters of [[{ title: 'Chapter', start: 0 }], [], null]) {
+      await expect(updateBuffer(input, { chapters })).rejects.toThrow(
+        'Chapter writing is only supported for MP4, ID3v2 and Vorbis comments'
+      );
+    }
+    expect(input).toEqual(before);
+  }
+);
+
 // Exercise both transfer directions with a different tag family, not just MP4 self-roundtrips.
 it.each([
   ['mp3', 'mp4'],
@@ -590,3 +643,45 @@ it.each([
     expect((await parseBuffer(copy, { mimeType: destination.mimeType })).common).toEqual(expected);
   }
 );
+
+describe('ID3v2.3 recording time frames in an ID3v2.4 tag', () => {
+  const frame = (id: string, text: string) => {
+    const header = Buffer.alloc(10);
+    header.write(id);
+    header.writeUInt32BE(text.length + 1, 4);
+    return Buffer.concat([header, Buffer.from([3]), Buffer.from(text)]);
+  };
+  // Some taggers keep the ID3v2.3 frames next to the TDRC which replaces them.
+  const frames = Buffer.concat([
+    frame('TIT2', 'Title'),
+    frame('TDRC', '2010-05-06'),
+    frame('TYER', '1999'),
+    frame('TDAT', '0102'),
+    frame('TIME', '1200'),
+    frame('TRDA', 'January 1999')
+  ]);
+  const tag = Buffer.alloc(10);
+  tag.write('ID3');
+  tag[3] = 4;
+  tag[9] = frames.length;
+  const audio = Buffer.alloc(5 * 417);
+  for (let offset = 0; offset < audio.length; offset += 417) {
+    audio.set([0xff, 0xfb, 0x90, 0x64], offset);
+  }
+  const file = Buffer.concat([tag, frames, audio]);
+  const ids = async (data: Uint8Array) =>
+    (await parseBuffer(data, 'audio/mpeg')).native['ID3v2.4'].map(tag => tag.id).sort();
+
+  it.each([
+    { patch: { date: '2015-01-02' }, expected: ['TDRC', 'TIT2'] },
+    { patch: { year: 2015 }, expected: ['TDRC', 'TIT2'] },
+    { patch: { date: null }, expected: ['TIT2'] }
+  ] as { patch: TagPatch; expected: string[] }[])('are removed by $patch', async ({ patch, expected }) => {
+    expect(await ids(await updateBuffer(file, patch))).toEqual(expected);
+  });
+
+  it('are kept when the date is not changed', async () => {
+    const updated = await updateBuffer(file, { title: 'Other title' });
+    expect(await ids(updated)).toEqual(['TDAT', 'TDRC', 'TIME', 'TIT2', 'TRDA', 'TYER']);
+  });
+});

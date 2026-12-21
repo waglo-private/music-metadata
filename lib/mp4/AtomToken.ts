@@ -1,5 +1,5 @@
 import { textDecode } from '@borewit/text-codec';
-import initDebug from 'debug';
+import { createDebug } from 'obug';
 import type { IGetToken, IToken } from 'strtok3';
 import * as Token from 'token-types';
 import { defaultMaxChapterCount } from '../common/Allocation.js';
@@ -8,7 +8,7 @@ import * as util from '../common/Util.js';
 import { FieldDecodingError, makeUnexpectedFileContentError } from '../ParseError.js';
 import type { IChapter } from '../type.js';
 
-const debug = initDebug('music-metadata:parser:MP4:atom');
+const debug = createDebug('music-metadata:parser:MP4:atom');
 
 export class Mp4ContentError extends makeUnexpectedFileContentError('MP4') {}
 
@@ -436,12 +436,30 @@ export interface ITrackHeaderAtom extends IVersionAndFlags {
   alternateGroup: number;
   displayWidth?: number;
   displayHeight?: number;
+  /** Degrees, clockwise, by which the matrix rotates the picture for display: 0, 90, 180 or 270 */
+  rotation?: number;
 
   /**
    * A 16-bit fixed-point value that indicates how loudly this track’s sound is to be played.
    * A value of 1.0 indicates normal volume.
    */
   volume: number;
+}
+
+/**
+ * The rotation of a matrix structure: a, b, u, c, d, v, x, y, w, where a, b, c and d are 16.16 fixed-point numbers.
+ * @returns Degrees clockwise, or `undefined` for a matrix which is not a rotation by a quarter turn, such as a mirror
+ */
+function matrixRotation(buf: Uint8Array, off: number): number | undefined {
+  const [a, b, u, c, d, v, w] = [0, 4, 8, 12, 16, 20, 32].map(position => Token.INT32_BE.get(buf, off + position));
+  // u, v and w are 2.30 fixed-point numbers: other than 0, 0 and 1 they add perspective or scale
+  if (u !== 0 || v !== 0 || w !== 0x40000000) {
+    return undefined;
+  }
+  const quarterTurns = ['1,0,0,1', '0,1,-1,0', '-1,0,0,-1', '0,-1,1,0'].indexOf(
+    [a, b, c, d].map(value => value / 65536).join()
+  );
+  return quarterTurns < 0 ? undefined : quarterTurns * 90;
 }
 
 /**
@@ -485,7 +503,8 @@ export class TrackHeaderAtom implements IGetToken<ITrackHeaderAtom> {
           ...(available >= 84
             ? {
                 displayWidth: Token.UINT32_BE.get(buf, off + 76) / 65536,
-                displayHeight: Token.UINT32_BE.get(buf, off + 80) / 65536
+                displayHeight: Token.UINT32_BE.get(buf, off + 80) / 65536,
+                rotation: matrixRotation(buf, off + 40)
               }
             : {})
         };
@@ -507,7 +526,8 @@ export class TrackHeaderAtom implements IGetToken<ITrackHeaderAtom> {
           ...(available >= 96
             ? {
                 displayWidth: Token.UINT32_BE.get(buf, off + 88) / 65536,
-                displayHeight: Token.UINT32_BE.get(buf, off + 92) / 65536
+                displayHeight: Token.UINT32_BE.get(buf, off + 92) / 65536,
+                rotation: matrixRotation(buf, off + 52)
               }
             : {})
         };
@@ -677,7 +697,8 @@ export const SoundSampleDescriptionV0: IGetToken<ISoundSampleDescriptionV0> = {
       sampleSize: Token.INT16_BE.get(buf, off + 2),
       compressionId: Token.INT16_BE.get(buf, off + 4),
       packetSize: Token.INT16_BE.get(buf, off + 6),
-      sampleRate: Token.UINT16_BE.get(buf, off + 8) + Token.UINT16_BE.get(buf, off + 10) / 10000
+      // Unsigned 16.16 fixed point
+      sampleRate: Token.UINT16_BE.get(buf, off + 8) + Token.UINT16_BE.get(buf, off + 10) / 65536
     };
   }
 };
@@ -809,8 +830,10 @@ export class StszAtom implements IGetToken<IStszAtom> {
 
     const entries: number[] = [];
     let totalSize = sampleSize * numberOfEntries;
+    // One view for the whole table: a token creates a view per entry, which is slow for the millions of samples of an audiobook.
+    const table = new DataView(buf.buffer, buf.byteOffset + off + 12, tableLength);
     for (let index = 0; index < tableEntries; ++index) {
-      const size = Token.UINT32_BE.get(buf, off + 12 + index * Token.UINT32_BE.len);
+      const size = table.getUint32(index * Token.UINT32_BE.len);
       if (sampleSize === 0) {
         totalSize += size;
       }
@@ -894,6 +917,9 @@ export class ChapterText implements IGetToken<string> {
 
 /** Nero chapter list (chpl): UTF-8 titles and start times in 100ns units. */
 export class ChapterListAtom implements IGetToken<IChapter[]> {
+  /** True only when every declared chapter is returned, without limiting or truncation. */
+  public isComplete = false;
+
   public constructor(
     public len: number,
     private readonly maxChapters = defaultMaxChapterCount,
@@ -901,6 +927,7 @@ export class ChapterListAtom implements IGetToken<IChapter[]> {
   ) {}
 
   public get(buf: Uint8Array, off: number): IChapter[] {
+    this.isComplete = false;
     const end = off + Math.min(this.len, buf.length - off);
     if (end - off < 5) {
       return [];
@@ -918,7 +945,8 @@ export class ChapterListAtom implements IGetToken<IChapter[]> {
       this.onLimit?.();
     }
     const chapters: IChapter[] = [];
-    for (let i = 0; i < Math.min(count, this.maxChapters) && position + 9 <= end; ++i) {
+    // One bounded look-ahead keeps the last retained end correct when the output is limited.
+    for (let i = 0; i < Math.min(count, this.maxChapters + 1) && position + 9 <= end; ++i) {
       const start = Token.UINT64_BE.get(buf, position);
       const titleLength = Token.UINT8.get(buf, position + 8);
       position += 9;
@@ -926,7 +954,18 @@ export class ChapterListAtom implements IGetToken<IChapter[]> {
         break;
       }
       if (start > BigInt(Number.MAX_SAFE_INTEGER)) {
+        // An excluded chapter can leave the last retained end unknown, not invalidate the list.
+        if (i === this.maxChapters) {
+          break;
+        }
         throw new Mp4ContentError('Chapter start exceeds Number.MAX_SAFE_INTEGER');
+      }
+      const previous = chapters.at(-1);
+      if (previous && Number(start) > previous.start) {
+        previous.end = Number(start);
+      }
+      if (i === this.maxChapters) {
+        break;
       }
       chapters.push({
         title: textDecode(buf.subarray(position, position + titleLength)),
@@ -935,6 +974,7 @@ export class ChapterListAtom implements IGetToken<IChapter[]> {
       });
       position += titleLength;
     }
+    this.isComplete = chapters.length === count;
     return chapters;
   }
 }

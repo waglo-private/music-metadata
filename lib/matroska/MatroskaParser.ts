@@ -1,7 +1,8 @@
-import initDebug from 'debug';
+import { createDebug } from 'obug';
 
 import { getMaxMetadataEntries } from '../common/Allocation.js';
 import { BasicParser } from '../common/BasicParser.js';
+import { normalizeBitrate } from '../common/TrackInfo.js';
 import { EbmlContentError, EbmlIterator, ParseAction } from '../ebml/EbmlIterator.js';
 import type { IElementContext } from '../ebml/types.js';
 import type { AnyTagValue, ITrackInfo, IVideoTrack } from '../type.js';
@@ -17,7 +18,7 @@ import {
   TrackType
 } from './types.js';
 
-const debug = initDebug('music-metadata:parser:matroska');
+const debug = createDebug('music-metadata:parser:matroska');
 const targetTypes: Readonly<Record<number, string | undefined>> = TargetType;
 
 interface IAlbumCandidate {
@@ -98,7 +99,11 @@ function videoInfo(video: ITrackVideo): IVideoTrack {
 export class MatroskaParser extends BasicParser {
   private tracksByUid = new Map<string, ITrackInfo>();
   private trackStatistics = new Map<string, Map<string, string>>();
-  private seekHead: ISeekHead | undefined;
+  /** SeekHead positions in the file, ascending */
+  private seekOffsets: number[] = [];
+  /** First entry of seekOffsets that may still lie ahead */
+  private nextSeek = 0;
+  private seekHeadCount = 0;
   private seekHeadOffset = 0;
   private selectedAudioTrackUid?: string;
   private albumCandidates: IAlbumCandidate[] = [];
@@ -115,6 +120,8 @@ export class MatroskaParser extends BasicParser {
   private skippedClusterTiming = false;
   private timecodeScaleNs = 1000000;
   private clusterTimecode?: number;
+  /** Bytes of all clusters, undefined when not known */
+  private clusterBytes?: number = 0;
   private clusterTracks = new Map<number, IClusterTrack>();
   private selectedAudioTrackNumber?: number;
   private tracksRead = false;
@@ -139,6 +146,8 @@ export class MatroskaParser extends BasicParser {
         switch (element.id) {
           case 0x18538067: // SeekPosition is relative to the Segment payload, not the SeekHead.
             this.seekHeadOffset = this.tokenizer.position;
+            this.seekOffsets = [];
+            this.seekHeadCount = 0;
             return ParseAction.ReadNext;
           case 0x1941a469: // Attachments are only used for cover pictures.
             return this.options.skipCovers ? ParseAction.IgnoreElement : ParseAction.ReadNext;
@@ -152,7 +161,10 @@ export class MatroskaParser extends BasicParser {
               : ParseAction.ReadNext;
           }
           case 0x114d9b74:
-            return this.flagUseIndexToSkipClusters ? ParseAction.ReadNext : ParseAction.IgnoreElement;
+            // RFC 9559, section 5.1.1: a Segment holds at most two SeekHead elements.
+            return this.flagUseIndexToSkipClusters && ++this.seekHeadCount <= 2
+              ? ParseAction.ReadNext
+              : ParseAction.IgnoreElement;
           case 0x63a2: // CodecPrivate is not exposed as metadata.
           case 0x6d80: // ContentEncodings
           case 0x1043a770: // Chapters are not currently exposed by this parser.
@@ -162,6 +174,7 @@ export class MatroskaParser extends BasicParser {
           case 0x1f43b675: // cluster
             this.clusterTimecode = undefined;
             this.pendingClusterBlocks = [];
+            this.addClusterBytes(element.length);
             this.flagScanClusterTiming =
               !!this.options.duration &&
               this.metadata.format.duration === undefined &&
@@ -174,14 +187,20 @@ export class MatroskaParser extends BasicParser {
             if (this.flagScanClusterTiming || element.length === -1) {
               return ParseAction.ReadNext;
             }
-            if (this.flagUseIndexToSkipClusters && this.seekHead) {
-              const index = (this.seekHead.seek ?? []).find(
-                index => index.position !== undefined && index.position + this.seekHeadOffset > this.tokenizer.position
-              );
-              if (index?.position !== undefined) {
+            if (this.flagUseIndexToSkipClusters) {
+              // The parser only moves forward, so entries behind it are never needed again.
+              while (
+                this.nextSeek < this.seekOffsets.length &&
+                this.seekOffsets[this.nextSeek] <= this.tokenizer.position
+              ) {
+                ++this.nextSeek;
+              }
+              const next = this.seekOffsets[this.nextSeek];
+              if (next !== undefined) {
                 // Go to next index position
-                const ignoreSize = index.position + this.seekHeadOffset - this.tokenizer.position;
+                const ignoreSize = next - this.tokenizer.position;
                 debug(`Use index to go to next position, ignoring ${ignoreSize} bytes`);
+                this.clusterBytes = undefined; // Clusters may be skipped
                 await this.tokenizer.ignore(ignoreSize);
                 return ParseAction.SkipElement;
               }
@@ -214,9 +233,17 @@ export class MatroskaParser extends BasicParser {
             this.metadata.setFormat('container', `EBML/${event.value}`);
             break;
 
-          case 0x114d9b74:
-            this.seekHead = event.value;
+          case 0x114d9b74: {
+            // Seek entries are not ordered by position: sort them once, to go to the nearest one ahead.
+            const seekHead = event.value as ISeekHead;
+            const offsets = (seekHead.seek ?? []).flatMap(({ position }) =>
+              position === undefined ? [] : [position + this.seekHeadOffset]
+            );
+            // The second SeekHead adds to the first.
+            this.seekOffsets = [...this.seekOffsets, ...offsets].sort((a, b) => a - b);
+            this.nextSeek = 0;
             break;
+          }
 
           case 0x1549a966:
             {
@@ -247,6 +274,7 @@ export class MatroskaParser extends BasicParser {
                     if (isCompleteTrack(entry)) {
                       return true;
                     }
+                    this.clusterBytes = undefined; // The clusters may hold the ignored track
                     this.metadata.addWarning('Ignoring Matroska track without valid TrackNumber, TrackType or CodecID');
                     return false;
                   })
@@ -332,6 +360,16 @@ export class MatroskaParser extends BasicParser {
                     this.metadata.setFormat('bitsPerSample', audioTrack.audio.bitDepth);
                   }
                 }
+                // All tracks are known: tell an observer which kinds there are, before the clusters are passed
+                for (const [flag, type] of [
+                  ['hasAudio', TrackType.audio],
+                  ['hasVideo', TrackType.video]
+                ] as const) {
+                  this.metadata.setFormat(
+                    flag,
+                    this.metadata.format.trackInfo.some(track => track.type === type)
+                  );
+                }
               }
             }
             break;
@@ -366,7 +404,7 @@ export class MatroskaParser extends BasicParser {
               if (simpleTag.name && value !== undefined) {
                 const nameUpper = simpleTag.name.toUpperCase();
                 if (isTrackTarget && nameUpper === 'ALBUM') {
-                  this.addNativeTag('track:ALBUM', value);
+                  this.metadata.addNativeTag('matroska', 'track:ALBUM', value);
                   this.albumCandidates.push({
                     value,
                     targetUIDs: targetUidKeys,
@@ -382,7 +420,7 @@ export class MatroskaParser extends BasicParser {
                   // Map track-level tags only when they target the selected audio track (or are untargeted).
                   // Tags targeting other tracks are preserved as native tags only.
                   if (selectedAudioUid !== undefined && !targetsSelectedAudio && !isUntargeted) {
-                    this.addNativeTag(`track:${simpleTag.name}`, value);
+                    this.metadata.addNativeTag('matroska', `track:${simpleTag.name}`, value);
                   } else {
                     await this.addTag(`${targetType}:${simpleTag.name}`, value);
                   }
@@ -453,6 +491,10 @@ export class MatroskaParser extends BasicParser {
     this.skippedClusterTiming ||= matroskaIterator.hasTruncatedPayload;
     this.applyTrackStatistics();
     this.applyClusterTiming();
+    if (matroskaIterator.hasTruncatedPayload) {
+      this.clusterBytes = undefined;
+    }
+    this.applyBitrate();
     await this.resolveTrackAlbum();
   }
 
@@ -602,12 +644,40 @@ export class MatroskaParser extends BasicParser {
     }
   }
 
-  private addNativeTag(tagId: string, value: AnyTagValue): void {
-    this.metadata.registerTagType('matroska');
-    if (!this.metadata.native.matroska) {
-      this.metadata.native.matroska = [];
+  private addClusterBytes(length: number | undefined): void {
+    const size = this.tokenizer.fileInfo.size;
+    if (
+      length === undefined ||
+      length < 0 || // Unknown length, as written to a stream
+      (size !== undefined && length > size - this.tokenizer.position)
+    ) {
+      this.clusterBytes = undefined;
+    } else if (this.clusterBytes !== undefined) {
+      this.clusterBytes += length;
     }
-    this.metadata.native.matroska.push({ id: tagId, value });
+  }
+
+  /**
+   * Set the bitrate of the selected audio track.
+   * Without track statistics it follows from the size of the clusters, when these hold no other track.
+   */
+  private applyBitrate(): void {
+    const stream =
+      this.selectedAudioTrackNumber === undefined
+        ? undefined
+        : this.clusterTracks.get(this.selectedAudioTrackNumber)?.stream;
+    if (!stream) {
+      return;
+    }
+    const duration = stream.duration ?? this.metadata.format.duration;
+    let bitrate = normalizeBitrate(stream.bitrate);
+    if (bitrate === undefined && this.metadata.format.trackInfo.length === 1 && this.clusterBytes && duration) {
+      bitrate = normalizeBitrate((this.clusterBytes * 8) / duration);
+    }
+    if (bitrate !== undefined) {
+      stream.bitrate = bitrate;
+      this.metadata.setFormat('bitrate', bitrate);
+    }
   }
 
   private async resolveTrackAlbum(): Promise<void> {

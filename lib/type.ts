@@ -85,13 +85,20 @@ export interface IRating {
 
 /** Common tags with normalized accessors. The underlying tag fields are unchanged. */
 export interface ICommonMetadata extends ICommonTagsResult {
-  /** Return the display credit, or join the artist list with commas and an ampersand. */
+  /** Return the display credit, or join the artist list with commas, also for repeated artist fields. */
   getArtist(): string | undefined;
   /** Return the artist list, or a one-entry list containing the display credit. */
   getArtists(): string[] | undefined;
 }
 
 export interface ICommonTagsResult {
+  /**
+   * Chapter titles and timestamps, independent of the on-disk chapter format.
+   * MP4 chapter reading requires includeChapters; timestamps use each chapter's
+   * timeScale (default 1). MP4 writing supports Nero chapter lists and QuickTime chapter tracks,
+   * ID3v2 writing chapter frames, FLAC and Ogg writing Vorbis chapter comments.
+   */
+  chapters?: IChapter[];
   /** Track number on the release. */
   trackNumber?: number;
   /** Disc number on the release. */
@@ -127,7 +134,7 @@ export interface ICommonTagsResult {
    */
   album?: string;
   /**
-   * Date
+   * Release date, as in Picard: the date on which this release was issued
    */
   date?: string;
   /**
@@ -139,9 +146,21 @@ export interface ICommonTagsResult {
    */
   originalYear?: number;
   /**
-   * Release date
+   * Release date from a tag which is specific to it. Most files only have `date`.
    */
   releaseDate?: string;
+  /**
+   * Date on which the recording was made
+   */
+  recordingDate?: string;
+  /**
+   * Text tags defined by a user or an application, which map to no other common tag
+   */
+  customTags?: ICustomTag[];
+  /**
+   * Links to web pages about the recording, other than `website`, `license` and `podcastUrl`
+   */
+  urls?: IUrlTag[];
   /**
    * List of comments
    */
@@ -159,7 +178,7 @@ export interface ICommonTagsResult {
    */
   composers?: string[];
   /**
-   * Synchronized lyrics
+   * Unsynchronized and synchronized lyrics, in source order within the selected tag format.
    */
   lyrics?: ILyricsTag[];
   /**
@@ -212,6 +231,7 @@ export interface ICommonTagsResult {
   engineers?: string[];
   /**
    * Publisher(s)
+   * @deprecated Use `labels`: the publisher of a file is read as its label, and `publishers` is written as `labels`.
    */
   publishers?: string[];
   /**
@@ -530,6 +550,10 @@ export interface ICommonTagsResult {
   replayGainUndo?: {
     leftChannel: number;
     rightChannel: number;
+    /**
+     * True when MP3Gain wrapped the gain values instead of clipping them; ID3v2 and APEv2 hold it, MP4 and Vorbis do not
+     */
+    wrap?: boolean;
   };
 
   /**
@@ -634,6 +658,11 @@ export interface IVideoTrack {
   pixelHeight?: number;
   displayWidth?: number;
   displayHeight?: number;
+  /**
+   * Degrees, clockwise, by which the picture is to be rotated for display: 90, 180 or 270; MP4 only.
+   * The widths and heights are those of the picture as stored: a rotation of 90 or 270 swaps them on display.
+   */
+  rotation?: number;
   displayUnit?: number;
   aspectRatioType?: number;
   colourSpace?: Uint8Array;
@@ -748,7 +777,8 @@ export interface IFormat {
   readonly audioMD5?: Uint8Array;
 
   /**
-   * Chapters in audio stream
+   * Chapters in audio stream. Also available as common.chapters.
+   * @deprecated Use common.chapters for reading and editing chapter metadata.
    */
   readonly chapters?: IChapter[];
 
@@ -845,6 +875,9 @@ export interface IID3v22NativeTagMap {
   CNT: number;
   IPL: Record<string, string[]>;
   PCS: number;
+  TXX: string;
+
+  [id: `TXX:${string}`]: string;
 }
 
 /**
@@ -985,6 +1018,7 @@ export type IVorbisNativeTagMap = Record<
   | 'ORIGINALDATE'
   | 'ORIGINALYEAR'
   | 'RELEASEDATE'
+  | 'RECORDINGDATE'
   | 'COMMENT'
   | 'DESCRIPTION'
   | 'TRACKNUMBER'
@@ -1104,6 +1138,7 @@ export type IAPEv2NativeTagMap = Record<
   | 'Originalyear'
   | 'Originaldate'
   | 'Releasedate'
+  | 'Recordingdate'
   | 'Comment'
   | 'Track'
   | 'Disc'
@@ -1184,6 +1219,7 @@ export type IAsfNativeTagMap = Record<
   | 'WM/AlbumTitle'
   | 'WM/Year'
   | 'WM/OriginalReleaseTime'
+  | 'WM/RecordingDate'
   | 'WM/OriginalReleaseYear'
   | 'Description'
   | 'WM/TrackNumber'
@@ -1379,6 +1415,7 @@ export type IITunesNativeTagMap = Record<
   | '----:com.apple.iTunes:ORIGINALDATE'
   | '----:com.apple.iTunes:ORIGINALYEAR'
   | '----:com.apple.iTunes:RELEASEDATE'
+  | '----:com.apple.iTunes:RECORDINGDATE'
   | 'desc'
   | 'ldes'
   | '©mvn'
@@ -1585,12 +1622,17 @@ export interface IChapter {
    * Timestamp where the chapter ends, in units of timeScale, when available.
    * Convert to seconds with end / (timeScale ?? 1).
    * When timeScale is omitted, end is already in seconds.
+   * ID3v2 preserves explicit ends, including gaps and overlaps. QuickTime uses
+   * the chapter sample's end. Nero derives ends from the following start when
+   * strictly later or, for the final chapter, the known file duration.
+   * Unknown, unsafe or non-increasing Nero ends are omitted. Vorbis comments
+   * hold no ends, these are derived the same way.
    */
   end?: number;
 
   /**
    * Number of timestamp units per second for start and end; defaults to 1 when omitted.
-   * ID3v2 chapters omit this field and use seconds. QuickTime chapters use their
+   * ID3v2 and Vorbis chapters omit this field and use seconds. QuickTime chapters use their
    * chapter track's timescale; Nero chapters use 10,000,000 units per second.
    * This timescale is independent of the audio sample rate.
    */
@@ -1686,7 +1728,8 @@ export type ParserType =
   | 'dsdiff'
   | 'adts'
   | 'matroska'
-  | 'caf';
+  | 'caf'
+  | 'amr';
 
 export interface IOptions {
   /**
@@ -1701,9 +1744,22 @@ export interface IOptions {
    * Maximum entries in an individual decoded user metadata list or table.
    * MP4 media indexes and container structures use a separate internal limit of 5000000 entries.
    * Defaults to 100000. Must be a positive safe integer.
-   * Independent of maxMemoryAllocation; does not limit total collected metadata or process memory.
+   * Independent of maxMemoryAllocation; does not limit process memory.
+   * All tags of a file together may hold 100000 entries, or maxMetadataEntries if that is higher.
    */
   maxMetadataEntries?: number;
+
+  /**
+   * Maximum warnings kept in quality.warnings.
+   * Defaults to 1000. Must be a positive safe integer.
+   * Further warnings are omitted, which a final warning tells.
+   */
+  maxWarnings?: number;
+
+  /**
+   * Stops reading when it is aborted, and rejects with its `reason`.
+   */
+  signal?: AbortSignal;
 
   /**
    * default: `false`, if set to `true`, it will parse the whole media file if required to determine the duration.
@@ -1711,13 +1767,28 @@ export interface IOptions {
   duration?: boolean;
 
   /**
+   * default: `false`, if set to `true` together with `duration`, an MPEG audio stream without a VBR header
+   * whose leading frames share one bitrate takes its duration from the file size, as it does without `duration`,
+   * instead of counting all its frames. Faster on large files, but junk or damaged data between the frames
+   * makes the estimate deviate from the decoded duration.
+   */
+  estimateCbrDuration?: boolean;
+
+  /**
+   * Separator of multiple values in an ID3v2.2 or ID3v2.3 text frame, such as two artists in `TPE1`.
+   * Default `'/'`; set it to the separator configured in the tagger, or to `''` to keep each value whole, as "AC/DC".
+   * Album artists, conductors and remixers, and the artists of ID3v2.2, are only separated when it is set.
+   */
+  id3v23Separator?: string;
+
+  /**
    * default: `false`, if set to `true`, it will skip parsing covers.
    */
   skipCovers?: boolean;
 
   /**
-   * default: `false`, if set to `true`, it will not search all the entire track for additional headers.
-   * Only recommenced to use in combination with streams.
+   * default: `false`. If `true`, skips the ID3v1, Lyrics3 and APEv2 tags at the end of MPEG, FLAC and DSF files
+   * when other tags were found, so a stream is not read to its end.
    */
   skipPostHeaders?: boolean;
 
@@ -1728,7 +1799,7 @@ export interface IOptions {
   includeChapters?: boolean;
 
   /**
-   * Maximum chapters returned for QuickTime/Nero MP4 and ID3v2 chapter lists.
+   * Maximum chapters returned for QuickTime/Nero MP4, ID3v2 and Vorbis comment chapter lists.
    * Defaults to 1000. Must be a positive safe integer.
    * Excess chapters are omitted with a warning; does not enable MP4 chapter parsing.
    */
@@ -1764,6 +1835,7 @@ export interface IApeHeader extends IOptions {
 }
 
 export interface IPrivateOptions extends IOptions {
+  hasID3v1?: boolean;
   apeHeader?: IApeHeader;
 }
 
@@ -1804,6 +1876,36 @@ export type Observer = (update: IMetadataEvent) => void;
 export interface ILyricsText {
   text: string;
   timestamp?: number;
+}
+
+/**
+ * Text tag defined by a user or an application
+ */
+export interface ICustomTag {
+  /**
+   * Name of the tag, as stored in the file
+   */
+  name: string;
+  value: string;
+}
+
+/**
+ * Kind of a link, after the ID3v2 URL link frame which holds it:
+ * `commercial` (`WCOM`), `audioFile` (`WOAF`), `audioSource` (`WOAS`), `radioStation` (`WORS`),
+ * `payment` (`WPAY`), `publisher` (`WPUB`), `user` (`WXXX`)
+ */
+export type UrlType = 'commercial' | 'audioFile' | 'audioSource' | 'radioStation' | 'payment' | 'publisher' | 'user';
+
+/**
+ * Link to a web page
+ */
+export interface IUrlTag {
+  type: UrlType;
+  url: string;
+  /**
+   * Description of a link of type `user`
+   */
+  description?: string;
 }
 
 export interface IComment {

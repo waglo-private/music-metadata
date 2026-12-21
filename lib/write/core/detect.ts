@@ -1,4 +1,9 @@
-import { detectImageType, detectMediaSignature, getFileTypeBoxSize } from '../../common/MediaFileType.js';
+import {
+  detectImageType,
+  detectMediaSignature,
+  getFileTypeBoxSize,
+  hasFileTypeBox
+} from '../../common/MediaFileType.js';
 import { ID3v2Header } from '../../id3v2/ID3v2Token.js';
 import type { ByteSource } from './source.shared.js';
 
@@ -6,19 +11,7 @@ import type { ByteSource } from './source.shared.js';
 const maxFileTypeBoxProbeLength = 4100;
 
 export type ContainerFormat =
-  | 'flac'
-  | 'id3'
-  | 'mp3'
-  | 'aac'
-  | 'wav'
-  | 'aiff'
-  | 'mp4'
-  | 'ogg'
-  | 'ape'
-  | 'wv'
-  | 'mpc'
-  | 'asf'
-  | 'unknown';
+  'flac' | 'id3' | 'mp3' | 'aac' | 'wav' | 'aiff' | 'mp4' | 'ogg' | 'ape' | 'wv' | 'mpc' | 'asf' | 'unknown';
 
 /** Detect containers with bounded reads, without closing or borrowing the source tokenizer. */
 export async function detectFormat(source: ByteSource): Promise<ContainerFormat> {
@@ -69,8 +62,15 @@ export async function detectFormat(source: ByteSource): Promise<ContainerFormat>
       case 'ogg':
       case 'asf':
         return parserType;
-      default:
-        return hasId3 ? 'id3' : 'unknown';
+      default: {
+        // An ISO file, such as a HEIF image, which is not routed to a writer is not searched either
+        if (hasId3 || parserType !== undefined || hasFileTypeBox(header)) {
+          return hasId3 ? 'id3' : 'unknown';
+        }
+        // MPEG or ADTS AAC audio behind other bytes, confirmed by its frames and not by the file extension
+        const { findUntaggedAudio } = await import('../id3v2/id3v2.js');
+        return (await findUntaggedAudio(source)) ?? 'unknown';
+      }
     }
   }
   return 'unknown';

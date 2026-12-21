@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { EndOfStreamError, fromBuffer, fromStream } from 'strtok3';
-import { assert, expectTypeOf } from 'vitest';
+import * as Token from 'token-types';
+import { assert, expect, expectTypeOf } from 'vitest';
 import { MetadataCollector } from '../lib/common/MetadataCollector.js';
 import * as mm from '../lib/index.js';
 import { Atom } from '../lib/mp4/Atom.js';
@@ -23,9 +24,11 @@ import {
   TrackHeaderAtom,
   TrackRunBox
 } from '../lib/mp4/AtomToken.js';
+import { chapterEditBounds } from '../lib/mp4/ChapterEdit.js';
 import { MP4Parser } from '../lib/mp4/MP4Parser.js';
 import { runIsolatedRegression } from './helpers/isolated-regression.js';
 import { Parsers } from './helpers/metadata-parsers.js';
+import { alter, atom, descendants, find } from './helpers/mp4-boxes.js';
 import {
   closeReadStream,
   makeByteReadableStreamFromFile,
@@ -296,6 +299,35 @@ describe('Parse MPEG-4', () => {
     }
   });
 
+  describe('track and disc numbers', () => {
+    function box(name: string, payload: Buffer): Buffer {
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(payload.length + 8);
+      header.write(name, 4, 'latin1');
+      return Buffer.concat([header, payload]);
+    }
+    const cases: [string, number[], string | undefined, number?, number?][] = [
+      ['above 255', [0, 0, 1, 5, 1, 44], '261/300', 261, 300],
+      ['without a total', [0, 0, 0, 5], '5', 5],
+      ['with an empty value', [], undefined]
+    ];
+    for (const [id, field] of [
+      ['trkn', 'track'],
+      ['disk', 'disc']
+    ] as const) {
+      for (const [name, value, native, no, of] of cases) {
+        it(`reads ${id} ${name}`, async () => {
+          const data = box('data', Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, ...value]));
+          const meta = box('meta', Buffer.concat([Buffer.alloc(4), box('ilst', box(id, data))]));
+          const result = await mm.parseBuffer(box('moov', box('udta', meta)), 'audio/mp4');
+          assert.deepEqual(result.native.iTunes ?? [], native === undefined ? [] : [{ id, value: native }]);
+          assert.equal(result.common[`${field}Number`], no);
+          assert.equal(result.common[`${field}Total`], of);
+        });
+      }
+    }
+  });
+
   describe('selective artwork buffering', () => {
     function box(name: string, body: Buffer): Buffer {
       const header = Buffer.alloc(8);
@@ -407,102 +439,52 @@ describe('Parse MPEG-4', () => {
     }
   });
 
-  describe('chapter sample lookup cursor', () => {
+  describe('chapter timeline sample lookup', () => {
     const parser = new MP4Parser(new MetadataCollector(), fromBuffer(new Uint8Array(0)), {});
-    function lookup(track: {
-      chunkOffsetTable: number[];
-      sampleToChunkTable: { firstChunk: number; samplesPerChunk: number }[];
-      timeToSampleTable: { count: number; duration: number }[];
-    }): (offset: number) => number {
-      return Reflect.get(parser, 'createSampleOffsetLookup').call(parser, track);
+    function lookup(sampleRate?: number): (start: number, timeScale: number) => number | undefined {
+      return (start, timeScale) =>
+        Reflect.get(parser, 'chapterSampleOffset').call(parser, start, timeScale, sampleRate);
     }
-    it('preserves first-match behavior for unordered offsets and backward queries', () => {
-      const find = lookup({
-        chunkOffsetTable: [100, 300, 200, 500],
-        sampleToChunkTable: [
-          { firstChunk: 1, samplesPerChunk: 2 },
-          { firstChunk: 3, samplesPerChunk: 1 }
-        ],
-        timeToSampleTable: [
-          { count: 0, duration: 1 },
-          { count: 3, duration: 10 },
-          { count: 3, duration: 20 }
-        ]
-      });
-      assert.deepEqual([100, 101, 250, 301, 501, 201, 199, 0].map(find), [0, 20, 20, 70, 90, 20, 20, 0]);
-    });
-    it('reuses the per-track lookup across chapter traversals with linear table visits', async () => {
-      let visits = 0;
-      const offsets = new Proxy(
-        Array.from({ length: 10000 }, (_, i) => i * 100),
-        {
-          get(target, key, receiver) {
-            if (typeof key === 'string' && /^\d+$/.test(key)) {
-              ++visits;
-            }
-            return Reflect.get(target, key, receiver);
-          }
-        }
+    it('rounds chapter timestamps at exact half-sample boundaries', () => {
+      const find = lookup(44100);
+      assert.deepEqual(
+        [0, 125, 3000, 7000].map(start => find(start, 1000)),
+        [0, 5513, 132300, 308700]
       );
-      const track = {
-        chunkOffsetTable: offsets,
-        sampleToChunkTable: [{ firstChunk: 1, samplesPerChunk: 1 }],
-        timeToSampleTable: [{ count: 10000, duration: 40 }]
-      };
-      const chapterTrack = {
-        sampleCount: 1000,
-        sampleSize: 0,
-        sampleSizeTable: new Array<number>(1000).fill(0),
-        chunkOffsetTable: Array.from({ length: 1000 }, (_, i) => (i + 1) * 1000),
-        sampleToChunkTable: [{ firstChunk: 1, samplesPerChunk: 1 }],
-        timeToSampleTable: [{ count: 1000, duration: 1000 }],
-        media: { header: { timeScale: 1000 } }
-      };
-      const metadata = new MetadataCollector();
-      const traversalParser = new MP4Parser(metadata, fromBuffer(new Uint8Array(0)), {});
-      const createLookup = Reflect.get(traversalParser, 'createSampleOffsetLookup');
-      let lookupCreations = 0;
-      Reflect.set(traversalParser, 'createSampleOffsetLookup', (audioTrack: typeof track) => {
-        ++lookupCreations;
-        return createLookup.call(traversalParser, audioTrack);
-      });
-      const parseChapters = () =>
-        Reflect.get(traversalParser, 'parseChapterTrack').call(
-          traversalParser,
-          chapterTrack,
-          track,
-          [{ offset: 0, end: 1000001 }],
-          false
-        );
-      const expected = Array.from({ length: 1000 }, (_, i) => ({
-        title: '',
-        start: i * 1000,
-        timeScale: 1000,
-        sampleOffset: (i + 1) * 400
-      }));
-      // Empty title samples exercise chapter traversal without reading sample bodies.
-      await parseChapters();
-      assert.deepEqual(metadata.format.chapters, expected);
-      assert.equal(lookupCreations, 1);
-      assert.isBelow(visits, 12000);
-      const cachedLookup = Reflect.get(track, 'chapterSampleLookup');
-      assert.isFunction(cachedLookup);
-
-      const previousVisits = visits;
-      await parseChapters();
-      assert.deepEqual(metadata.format.chapters, expected);
-      assert.equal(lookupCreations, 1);
-      assert.strictEqual(Reflect.get(track, 'chapterSampleLookup'), cachedLookup);
-      assert.isBelow(visits - previousVisits, 12000);
+      assert.equal(lookup(25)(29, 50), 15);
+      // A fractional start, as the end of a clipped edit can be
+      assert.equal(lookup(44100)(0.5, 1), 22050);
     });
-    it('retains safe timing arithmetic when advancing an existing lookup', () => {
-      const find = lookup({
-        chunkOffsetTable: [0, 100],
-        sampleToChunkTable: [{ firstChunk: 1, samplesPerChunk: 1 }],
-        timeToSampleTable: [{ count: 2, duration: Number.MAX_SAFE_INTEGER }]
-      });
-      assert.equal(find(100), Number.MAX_SAFE_INTEGER);
-      assert.throws(() => find(200), Mp4ContentError, 'Unsafe audio sample timing');
+    it('rounds exact half-sample boundaries at a fractional sample rate', () => {
+      // 29 / 25 * 48012.5 is exactly 55694.5, which a division first rounds down to 55694.49999999999
+      assert.equal(lookup(48012.5)(29, 25), 55695);
+      assert.equal(lookup(44100.5)(1, 1), 44101);
+      assert.equal(lookup(44100.25)(1, 1), 44100);
+      assert.equal(lookup(48012.5)(0, 25), 0);
+      assert.isUndefined(lookup(48012.5)(Number.MAX_SAFE_INTEGER, 1));
+    });
+    it('decodes a fractional sample rate as 16.16 fixed point, for the format and the chapter offsets', async () => {
+      const buffer = await fs.promises.readFile(path.join(mp4Samples, 'quicktime-chapters.m4b'));
+      const description = buffer.indexOf(Buffer.from('mp4a'));
+      assert.isAtLeast(description, 0);
+      assert.deepEqual([buffer.readUInt16BE(description + 28), buffer.readUInt16BE(description + 30)], [22050, 0]);
+      // The low word holds the fraction: 0x8000 / 65536 is half a hertz
+      buffer.writeUInt16BE(0x8000, description + 30);
+      const { format } = await mm.parseBuffer(buffer, 'audio/mp4', { includeChapters: true });
+      assert.strictEqual(format.sampleRate, 22050.5);
+      // Chapters at 0, 3 and 7 seconds: 3 * 22050.5 = 66151.5 and 7 * 22050.5 = 154353.5 round half up
+      assert.deepEqual(
+        format.chapters?.map(chapter => chapter.sampleOffset),
+        [0, 66152, 154354]
+      );
+    });
+    it('omits offsets when the sample rate is unknown or the result is unsafe', () => {
+      for (const rate of [undefined, 0, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.isUndefined(lookup(rate)(1000, 1000));
+      }
+      const find = lookup(48000);
+      assert.isUndefined(find(Number.MAX_SAFE_INTEGER, 1));
+      assert.isUndefined(find(-1, 1));
     });
   });
 
@@ -1179,6 +1161,19 @@ describe('Parse MPEG-4', () => {
     });
   });
 
+  describe('container duration of a fragmented file includes the fragments', () => {
+    // 2 s of video and 1 s of audio; the movie header covers only the samples in the movie box
+    for (const fileName of ['fragmented-moov-samples.mp4', 'fragmented-empty-moov.mp4']) {
+      Parsers.forEach(parser => {
+        it(`${fileName}: ${parser.description}`, async context => {
+          const { format } = await parser.parse(() => context.skip(), path.join(mp4Samples, fileName), 'video/mp4');
+          assert.approximately(format.duration, 1.04644, 1e-5, 'format.duration');
+          assert.approximately(format.containerDuration, 2.046484, 1e-5, 'format.containerDuration');
+        });
+      });
+    }
+  });
+
   it('bitrate id4.m4a', async () => {
     const filePath = path.join(mp4Samples, 'id4.m4a');
     const { format } = await mm.parseFile(filePath, { duration: true });
@@ -1804,6 +1799,27 @@ describe('Parse MPEG-4', () => {
         const moov = box('moov', ...headers, ...tracks.map((spec, index) => trackBox(index + 1, spec)));
         return concat(ftyp, moov, box('mdat', new Uint8Array(8)));
       }
+
+      it.each([
+        { dataFormat: 'ec-3', codec: 'E-AC-3', lossless: false },
+        { dataFormat: 'fLaC', codec: 'FLAC', lossless: true },
+        { dataFormat: 'Opus', codec: 'Opus', lossless: false },
+        { dataFormat: 'ac-4', codec: 'AC-4', lossless: false }
+      ])('identifies $codec audio from the $dataFormat sample entry', async ({ dataFormat, codec, lossless }) => {
+        const input = mp4({ handler: 'soun', dataFormat, entrySize: 36, audioLike: true });
+        const { format } = await mm.parseBuffer(input, 'audio/mp4');
+
+        assert.equal(format.codec, codec);
+        assert.strictEqual(format.lossless, lossless);
+        assert.isTrue(format.hasAudio);
+        assert.lengthOf(format.trackInfo, 1);
+        assert.include(format.trackInfo[0], {
+          type: mm.TrackType.audio,
+          codecId: dataFormat,
+          codecName: codec,
+          lossless
+        });
+      });
 
       describe('explicit track context', () => {
         const audioTrack: ITrackSpec = {
@@ -2747,6 +2763,38 @@ describe('Parse MPEG-4', () => {
           });
         }
 
+        it.each([
+          [0x69, 'MPEG-2 layer 3'],
+          [0x6b, 'MPEG-1 layer 3']
+        ])('identifies MPEG audio from object type indication %i', async (indication, codec) => {
+          const data = es(
+            concat(new Uint8Array(3), descriptor(4, concat(Uint8Array.of(indication, 0x15), new Uint8Array(11))))
+          );
+          const { format } = await parse(box('esds', data));
+          assert.equal(format.codec, codec);
+          assert.isFalse(format.lossless);
+          assert.include(format.trackInfo[0], { codecId: 'mp4a', codecName: codec, lossless: false });
+        });
+
+        it.each([
+          ['samr', 'AMR'],
+          ['sawb', 'AMR-WB']
+        ])('names the codec of a 3GPP %s sample entry', async (dataFormat, codec) => {
+          const { format } = await mm.parseBuffer(
+            mp4({ handler: 'soun', dataFormat, entrySize: 36, audioLike: true }),
+            'audio/mp4'
+          );
+          assert.equal(format.codec, codec);
+          assert.isFalse(format.lossless);
+          assert.include(format.trackInfo[0], { codecId: dataFormat, codecName: codec, lossless: false });
+        });
+
+        it('reads an MP4 file with MP3 audio', async () => {
+          const { format } = await mm.parseFile(path.join(mp4Samples, 'mp3-in-mp4.m4a'));
+          assert.equal(format.codec, 'MPEG-1 layer 3');
+          assert.equal(format.sampleRate, 48000);
+        });
+
         it('identifies USAC from escaped Audio Object Type 42', async () => {
           const { format } = await parse(box('esds', config(Uint8Array.of(0xf9, 0x48, 0x24, 0x21))));
           assert.equal(format.codec, 'MPEG-4/AAC');
@@ -3053,6 +3101,64 @@ describe('Parse MPEG-4', () => {
 
   describe('Track Header (tkhd) atom', () => {
     const MAC_EPOCH_OFFSET = 2082844800; // seconds between 1904-01-01 and 1970-01-01
+
+    // The entries a, b, c and d of the matrix, and the rotation for display, clockwise
+    const matrices: [name: string, abcd: number[], rotation: number | undefined, uvw?: number[]][] = [
+      ['no rotation', [1, 0, 0, 1], 0],
+      ['a quarter turn', [0, 1, -1, 0], 90],
+      ['a half turn', [-1, 0, 0, -1], 180],
+      ['three quarter turns', [0, -1, 1, 0], 270],
+      ['a mirror', [-1, 0, 0, 1], undefined],
+      ['a mirror with a quarter turn', [0, 1, 1, 0], undefined],
+      ['a scale', [2, 0, 0, 2], undefined],
+      // u, v and w, as 2.30 fixed-point numbers
+      ['a quarter turn with perspective', [0, 1, -1, 0], undefined, [0x100000, 0, 0x40000000]],
+      ['a quarter turn with a scale in w', [0, 1, -1, 0], undefined, [0, 0, 0x20000000]]
+    ];
+
+    function writeMatrix(
+      view: DataView,
+      offset: number,
+      [a, b, c, d]: number[],
+      [u, v, w]: number[] = [0, 0, 0x40000000]
+    ): void {
+      [a * 65536, b * 65536, u, c * 65536, d * 65536, v, 0, 0, w].forEach((value, index) => {
+        view.setInt32(offset + 4 * index, value);
+      });
+    }
+
+    describe.each(matrices)('reads the rotation of %s', (_name, abcd, rotation, uvw) => {
+      it.each([
+        [0, 40],
+        [1, 52]
+      ])('from a version %s header', (version, matrixOffset) => {
+        const buf = new Uint8Array(matrixOffset + 44);
+        buf[0] = version;
+        const view = new DataView(buf.buffer);
+        writeMatrix(view, matrixOffset, abcd, uvw);
+        view.setUint32(matrixOffset + 36, 640 * 65536);
+        view.setUint32(matrixOffset + 40, 360 * 65536);
+        const header = new TrackHeaderAtom(buf.length).get(buf, 0);
+        assert.strictEqual(header.rotation, rotation);
+        assert.strictEqual(header.displayWidth, 640);
+        assert.strictEqual(header.displayHeight, 360);
+      });
+
+      it('in the video track of a file', async () => {
+        const data = fs.readFileSync(path.join(mp4Samples, 'mp4-video.mp4'));
+        const plain = (await mm.parseBuffer(data)).format.trackInfo.find(track => track.video);
+        assert.isUndefined(plain?.video?.rotation, 'rotation of the sample as it is');
+        const tkhd = data.indexOf('tkhd') + 4;
+        assert.strictEqual(data[tkhd], 0, 'version of the track header');
+        writeMatrix(new DataView(data.buffer, data.byteOffset), tkhd + 40, abcd, uvw);
+        const video = (await mm.parseBuffer(data)).format.trackInfo.find(track => track.video)?.video;
+        // No rotation is not reported
+        assert.strictEqual(video?.rotation, rotation || undefined);
+        // The sizes are those of the picture as stored
+        assert.strictEqual(video?.displayWidth, plain?.video?.displayWidth);
+        assert.strictEqual(video?.displayHeight, plain?.video?.displayHeight);
+      });
+    });
 
     for (const [version, minimumLength] of [
       [0, 38],
@@ -3460,93 +3566,108 @@ describe('Parse MPEG-4', () => {
           assert.deepEqual(common.discNumber, undefined, 'common.discNumber');
           assert.deepEqual(common.trackNumber, undefined, 'common.trackNumber');
           assert.isUndefined(common.comments, 'common.comment');
+          assert.strictEqual(common.chapters, format.chapters, 'legacy chapter alias');
 
           const iTunes = mm.orderTags(metadata.native.iTunes);
           assert.deepEqual(iTunes.stik, [2], 'iTunes.stik = 2 = Audiobook'); // Ref: http://www.zoyinc.com/?p=1004
 
           assert.deepEqual(format.chapters, [
             {
-              sampleOffset: 45056,
+              sampleOffset: 0,
               timeScale: 44100,
               start: 0,
+              end: 2690214,
               title: "01 - Baby's Opera: 01 - Girls and Boys"
             },
             {
-              sampleOffset: 2695168,
+              sampleOffset: 2690214,
               timeScale: 44100,
               start: 2690214,
+              end: 5072343,
               title: "02 - Baby's Opera: 02 - The Mulberry Bush"
             },
             {
-              sampleOffset: 5083136,
+              sampleOffset: 5072343,
               timeScale: 44100,
               start: 5072343,
+              end: 8335466,
               title: "03 - Baby's Opera: 03 - Oranges and Lemons"
             },
             {
-              sampleOffset: 8352768,
+              sampleOffset: 8335466,
               timeScale: 44100,
               start: 8335466,
+              end: 10539994,
               title: "04 - Baby's Opera: 04 - St. Paul's Steeple"
             },
             {
-              sampleOffset: 10544128,
+              sampleOffset: 10539994,
               timeScale: 44100,
               start: 10539994,
+              end: 12260367,
               title: "05 - Baby's Opera: 05 - My Lady's Garden"
             },
             {
-              sampleOffset: 12284928,
+              sampleOffset: 12260367,
               timeScale: 44100,
               start: 12260367,
+              end: 14112293,
               title: "06 - Baby's Opera: 12 - Dickory Dock"
             },
             {
-              sampleOffset: 14125056,
+              sampleOffset: 14112293,
               timeScale: 44100,
               start: 14112293,
+              end: 16405319,
               title: "07 - Baby's Opera: 22 - Baa!Baa!Black Sheep"
             },
             {
-              sampleOffset: 16410624,
+              sampleOffset: 16405319,
               timeScale: 44100,
               start: 16405319,
+              end: 19051667,
               title: "08 - Baby's Bouquet: 01 - Dedication and Polly put the Kettle On"
             },
             {
-              sampleOffset: 19068928,
+              sampleOffset: 19051667,
               timeScale: 44100,
               start: 19051667,
+              end: 21653824,
               title: "09 - Baby's Bouquet: 02 - Hot Cross Buns"
             },
             {
-              sampleOffset: 21685248,
+              sampleOffset: 21653824,
               timeScale: 44100,
               start: 21653824,
+              end: 30429742,
               title: "10 - Baby's Bouquet: 03 - The Little Woman and the Pedlar"
             },
             {
-              sampleOffset: 30461952,
+              sampleOffset: 30429742,
               timeScale: 44100,
               start: 30429742,
+              end: 37750318,
               title: "11 - Baby's Bouquet: 04 - The Little Disaster"
             },
             {
-              sampleOffset: 37761024,
+              sampleOffset: 37750318,
               timeScale: 44100,
               start: 37750318,
+              end: 39602731,
               title: "12 - Baby's Bouquet: 05 - The Old Woman of Norwich"
             },
             {
-              sampleOffset: 39628800,
+              sampleOffset: 39602731,
               timeScale: 44100,
               start: 39602731,
+              end: 41498151,
               title: "13 - Baby's Bouquet: 12 - Lucy Locket"
             },
             {
-              sampleOffset: 41500672,
+              sampleOffset: 41498151,
               timeScale: 44100,
               start: 41498151,
+              end: 43712512,
               title: "14 - Baby's Bouquet: 18 - The North Wind & the Robin"
             }
           ]);
@@ -3589,6 +3710,10 @@ describe('Parse MPEG-4', () => {
         assert.deepEqual(
           expected.format.chapters.map(chapter => chapter.start),
           [0, 3000, 7000]
+        );
+        assert.deepEqual(
+          expected.format.chapters.map(chapter => chapter.end),
+          [3000, 7000, 10000]
         );
       });
 
@@ -3697,7 +3822,8 @@ describe('Parse MPEG-4', () => {
 
       for (const includeChapters of [undefined, false]) {
         it(`leaves chapters disabled with includeChapters=${includeChapters}`, async () => {
-          const { format } = await mm.parseBuffer(fixture().buffer, 'audio/mp4', { includeChapters });
+          const { common, format } = await mm.parseBuffer(fixture().buffer, 'audio/mp4', { includeChapters });
+          assert.isUndefined(common.chapters);
           assert.isUndefined(format.chapters);
           assert.strictEqual(format.duration, expected.format.duration);
         });
@@ -3778,7 +3904,7 @@ describe('Parse MPEG-4', () => {
         length.writeUInt16BE(bytes.length);
         return Buffer.concat([length, bytes]);
       };
-      const nero = (version = 1) =>
+      const nero = (version = 1, starts = [0, 125_000_000]) =>
         box(
           'udta',
           box(
@@ -3786,10 +3912,10 @@ describe('Parse MPEG-4', () => {
             Buffer.from([version, 0, 0, 0]),
             ...(version ? [u32(0)] : []),
             Buffer.from([2]),
-            u64(0n),
+            u64(BigInt(starts[0])),
             Buffer.from([7]),
             Buffer.from('Prelude'),
-            u64(125_000_000n),
+            u64(BigInt(starts[1])),
             Buffer.from([9]),
             Buffer.from('Chapter 1')
           )
@@ -3808,7 +3934,11 @@ describe('Parse MPEG-4', () => {
         emptyTitles = false,
         chapterCount,
         orphanReference = false,
-        audioTables
+        audioTables,
+        mediaDuration = 90_000,
+        movieDuration,
+        neroStarts,
+        chapterTiming
       }: {
         trailing?: boolean;
         grouped?: boolean;
@@ -3823,6 +3953,10 @@ describe('Parse MPEG-4', () => {
         chapterCount?: number;
         orphanReference?: boolean;
         audioTables?: { timing: number[][]; chunks: number[][]; offsets?: number[] };
+        mediaDuration?: number;
+        movieDuration?: number;
+        neroStarts?: number[];
+        chapterTiming?: number[][];
       } = {}) {
         const samples = chapterCount
           ? Array.from({ length: chapterCount }, () => text('C'))
@@ -3850,9 +3984,9 @@ describe('Parse MPEG-4', () => {
             header[0] = version;
             header.writeUInt32BE(1_000, version ? 20 : 12);
             if (version) {
-              header.writeBigUInt64BE(90_000n, 24);
+              header.writeBigUInt64BE(BigInt(mediaDuration), 24);
             } else {
-              header.writeUInt32BE(90_000, 16);
+              header.writeUInt32BE(mediaDuration, 16);
             }
             return box('mdhd', header);
           };
@@ -3924,42 +4058,49 @@ describe('Parse MPEG-4', () => {
                   table('stsc', invalidRuns ?? [[1, grouped ? samples.length : 1, 1]]),
                   table(
                     'stts',
-                    chapterCount
-                      ? [[chapterCount, 1_000]]
-                      : fixed
-                        ? [[2, 10_000]]
-                        : [
-                            [1, 5_000],
-                            [2, 30_000]
-                          ]
+                    chapterTiming ??
+                      (chapterCount
+                        ? [[chapterCount, 1_000]]
+                        : fixed
+                          ? [[2, 10_000]]
+                          : [
+                              [1, 5_000],
+                              [2, 30_000]
+                            ])
                   ),
                   fullBox('stsz', u32(fixed ? sizes[0] : 0), u32(samples.length), ...(fixed ? [] : sizes.map(u32)))
                 )
               )
             )
           );
+          const movieHeader = Buffer.alloc(100);
+          movieHeader.writeUInt32BE(1_000, 12);
+          movieHeader.writeUInt32BE(movieDuration ?? 0, 16);
           return box(
             'moov',
+            ...(movieDuration === undefined ? [] : [box('mvhd', movieHeader)]),
             audioTrack,
             ...(orphanReference ? [box('tref', box('chap', u32(99)))] : []),
             chapterTrack,
-            ...(neroVersion === undefined ? [] : [nero(neroVersion)])
+            ...(neroVersion === undefined ? [] : [nero(neroVersion, neroStarts)])
           );
         };
         const moov = moovFor(ftyp.length + (trailing ? 0 : moovFor(0).length));
         return Buffer.concat(trailing ? [ftyp, box('mdat', payload), moov] : [ftyp, moov, box('mdat', payload)]);
       }
 
-      const chapterList = (metadata: mm.IAudioMetadata) =>
-        metadata.format.chapters?.map(({ title, start, timeScale }) => ({ title, start, timeScale }));
+      const chapterList = (metadata: mm.IAudioMetadata) => {
+        assert.strictEqual(metadata.common.chapters, metadata.format.chapters, 'legacy chapter alias');
+        return metadata.common.chapters?.map(({ title, start, end, timeScale }) => ({ title, start, end, timeScale }));
+      };
       const expected = [
-        { title: 'Opening Credits', start: 0, timeScale: 1_000 },
-        { title: 'Chapter 1', start: 5_000, timeScale: 1_000 },
-        { title: 'Chapter 2', start: 35_000, timeScale: 1_000 }
+        { title: 'Opening Credits', start: 0, end: 5_000, timeScale: 1_000 },
+        { title: 'Chapter 1', start: 5_000, end: 35_000, timeScale: 1_000 },
+        { title: 'Chapter 2', start: 35_000, end: 65_000, timeScale: 1_000 }
       ];
       const expectedNero = [
-        { title: 'Prelude', start: 0, timeScale: 10_000_000 },
-        { title: 'Chapter 1', start: 125_000_000, timeScale: 10_000_000 }
+        { title: 'Prelude', start: 0, end: 125_000_000, timeScale: 10_000_000 },
+        { title: 'Chapter 1', start: 125_000_000, end: 900_000_000, timeScale: 10_000_000 }
       ];
 
       for (const stream of [false, true]) {
@@ -3992,35 +4133,43 @@ describe('Parse MPEG-4', () => {
               assert.approximately(metadata.format.duration, 10, 0.02);
               assert.strictEqual(metadata.format.codec, 'MPEG-4/AAC');
               assert.deepEqual(
-                metadata.format.chapters?.map(({ title, start, timeScale }) => ({ title, start: start / timeScale })),
+                metadata.format.chapters?.map(({ title, start, end, timeScale }) => ({
+                  title,
+                  start: start / timeScale,
+                  end: end / timeScale
+                })),
                 [
-                  { title: 'Opening Credits', start: 0 },
-                  { title: 'Chapter 1', start: 3 },
-                  { title: 'Chapter 2', start: 7 }
+                  { title: 'Opening Credits', start: 0, end: 3 },
+                  { title: 'Chapter 1', start: 3, end: 7 },
+                  { title: 'Chapter 2', start: 7, end: filename === 'chapters-leading.m4b' ? 10 : 10.008 }
                 ]
               );
+              assert.isAbove(metadata.format.containerDuration, 10);
             });
           }
         }
       });
 
-      describe('audio tables for chapter offsets', () => {
+      describe('chapter offsets independent of audio byte layout', () => {
         for (const stream of [false, true]) {
-          function parse(buffer: Uint8Array): Promise<mm.IAudioMetadata> {
+          function parse(buffer: Uint8Array, options: mm.IOptions = {}): Promise<mm.IAudioMetadata> {
             return stream
-              ? mm.parseStream(Readable.from([buffer], { objectMode: false }), 'audio/mp4', { includeChapters: true })
-              : mm.parseBuffer(buffer, 'audio/mp4', { includeChapters: true });
+              ? mm.parseStream(Readable.from([buffer], { objectMode: false }), 'audio/mp4', {
+                  ...options,
+                  includeChapters: true
+                })
+              : mm.parseBuffer(buffer, 'audio/mp4', { ...options, includeChapters: true });
           }
 
-          it(`rejects exhausted timing in the audiobook fixture (${stream ? 'stream' : 'buffer'})`, async () => {
+          it(`retains chapter offsets when unrelated audio timing is incomplete (${stream ? 'stream' : 'buffer'})`, async () => {
             const buffer = await fs.promises.readFile(path.join(mp4Samples, 'BabysSongbook_librivox.m4b'));
+            const baseline = await parse(buffer);
             const timing = buffer.indexOf(Buffer.from('stts'));
             assert.isAtLeast(timing, 0);
             buffer.writeUInt32BE(0, timing + 12);
-            await rejects(
-              parse(buffer),
-              error => error instanceof Mp4ContentError && /Missing audio sample timing/.test(error.message)
-            );
+            const metadata = await parse(buffer);
+            assert.isNotEmpty(baseline.format.chapters!);
+            assert.deepEqual(metadata.format.chapters, baseline.format.chapters);
           });
 
           const malformed = [
@@ -4048,19 +4197,19 @@ describe('Parse MPEG-4', () => {
             { name: 'unsafe sample duration sum', timing: [[0xffffffff, 0xffffffff]], chunks: [[1, 0xffffffff, 1]] }
           ];
           for (const { name, ...audioTables } of malformed) {
-            it(`rejects ${name} with an MP4 content error (${stream ? 'stream' : 'buffer'})`, async () => {
-              await rejects(parse(audiobook({ audioTables })), error => error instanceof Mp4ContentError);
-            });
-            it(`preserves Nero fallback for ${name} (${stream ? 'stream' : 'buffer'})`, async () => {
-              const metadata = await parse(audiobook({ audioTables, neroVersion: 1 }));
-              assert.deepEqual(chapterList(metadata), expectedNero);
-              assert.isTrue(
-                metadata.quality.warnings.some(warning => warning.message.startsWith('Cannot read chapter track:'))
-              );
-            });
+            for (const neroVersion of [undefined, 1]) {
+              it(`retains chapters despite ${name} in unrelated audio tables (Nero=${neroVersion}, stream=${stream})`, async () => {
+                const metadata = await parse(audiobook({ audioTables, neroVersion }));
+                assert.deepEqual(chapterList(metadata), expected);
+                assert.deepEqual(
+                  metadata.format.chapters?.map(chapter => chapter.sampleOffset),
+                  [0, 5000, 35000]
+                );
+              });
+            }
           }
 
-          for (const { name, timing, chunks, offsets, expectedOffset } of [
+          for (const { name, timing, chunks, offsets } of [
             {
               name: 'skippable zero-count runs',
               timing: [
@@ -4068,8 +4217,7 @@ describe('Parse MPEG-4', () => {
                 [2, 50]
               ],
               chunks: [[1, 2, 1]],
-              offsets: [0],
-              expectedOffset: 100
+              offsets: [0]
             },
             {
               name: 'timing runs crossing chunk boundaries',
@@ -4078,8 +4226,7 @@ describe('Parse MPEG-4', () => {
                 [3, 30]
               ],
               chunks: [[1, 2, 1]],
-              offsets: [0, 50],
-              expectedOffset: 110
+              offsets: [0, 50]
             },
             {
               name: 'changing samples per chunk',
@@ -4088,28 +4235,60 @@ describe('Parse MPEG-4', () => {
                 [1, 1, 1],
                 [2, 3, 1]
               ],
-              offsets: [0, 50],
-              expectedOffset: 100
+              offsets: [0, 50]
             },
-            { name: 'zero-duration samples', timing: [[2, 0]], chunks: [[1, 2, 1]], offsets: [0], expectedOffset: 0 }
+            { name: 'zero-duration samples', timing: [[2, 0]], chunks: [[1, 2, 1]], offsets: [0] }
           ]) {
             it(`retains offsets for ${name} (${stream ? 'stream' : 'buffer'})`, async () => {
               const metadata = await parse(audiobook({ audioTables: { timing, chunks, offsets } }));
               assert.deepEqual(chapterList(metadata), expected);
               assert.deepEqual(
                 metadata.format.chapters?.map(chapter => chapter.sampleOffset),
-                [expectedOffset, expectedOffset, expectedOffset]
+                [0, 5000, 35000]
               );
             });
           }
 
-          it(`omits optional sample offsets when audio timing is absent (${stream ? 'stream' : 'buffer'})`, async () => {
+          it(`sets sample offsets before notifying observers (${stream ? 'stream' : 'buffer'})`, async () => {
+            const observed: mm.IChapter[][] = [];
+            const metadata = await parse(
+              audiobook({ audioTables: { timing: [[2, 0]], chunks: [[1, 2, 1]], offsets: [0] } }),
+              {
+                observer(event) {
+                  if (event.tag.type === 'format' && event.tag.id === 'chapters') {
+                    observed.push(event.metadata.format.chapters.map(chapter => ({ ...chapter })));
+                  }
+                }
+              }
+            );
+            assert.deepEqual(
+              metadata.format.chapters?.map(chapter => chapter.sampleOffset),
+              [0, 5000, 35000]
+            );
+            // A copy made during the single event holds the offsets
+            assert.deepEqual(observed, [metadata.format.chapters]);
+          });
+
+          it(`derives sample offsets when audio timing is absent (${stream ? 'stream' : 'buffer'})`, async () => {
             const metadata = await parse(audiobook({ audioTables: { timing: [], chunks: [[1, 1, 1]] } }));
             assert.deepEqual(chapterList(metadata), expected);
-            assert.isTrue(metadata.format.chapters?.every(chapter => chapter.sampleOffset === undefined));
+            assert.deepEqual(
+              metadata.format.chapters?.map(chapter => chapter.sampleOffset),
+              [0, 5000, 35000]
+            );
           });
-          it(`omits optional sample offsets when audio chunk mappings are absent (${stream ? 'stream' : 'buffer'})`, async () => {
+          it(`derives sample offsets when audio chunk mappings are absent (${stream ? 'stream' : 'buffer'})`, async () => {
             const metadata = await parse(audiobook({ audioTables: { timing: [[2, 50]], chunks: [] } }));
+            assert.deepEqual(chapterList(metadata), expected);
+            assert.deepEqual(
+              metadata.format.chapters?.map(chapter => chapter.sampleOffset),
+              [0, 5000, 35000]
+            );
+          });
+          it(`omits optional offsets when the audio sample rate is unknown (${stream ? 'stream' : 'buffer'})`, async () => {
+            const buffer = audiobook();
+            buffer.writeUInt32BE(0, buffer.indexOf('mp4a') + 28);
+            const metadata = await parse(buffer);
             assert.deepEqual(chapterList(metadata), expected);
             assert.isTrue(metadata.format.chapters?.every(chapter => chapter.sampleOffset === undefined));
           });
@@ -4118,6 +4297,139 @@ describe('Parse MPEG-4', () => {
 
       // Constructed boxes below cover malformed input and table/encoding boundary cases.
       describe('MP4 chapter sample tables', () => {
+        for (const stream of [false, true]) {
+          const parse = (buffer: Uint8Array, options: mm.IOptions = {}) =>
+            stream
+              ? mm.parseStream(Readable.from([buffer], { objectMode: false }), 'audio/mp4', {
+                  includeChapters: true,
+                  ...options
+                })
+              : mm.parseBuffer(buffer, 'audio/mp4', { includeChapters: true, ...options });
+
+          it(`preserves a QuickTime sample end before the audio ends (${stream ? 'stream' : 'buffer'})`, async () => {
+            const metadata = await parse(audiobook({ neroVersion: 1, movieDuration: 90_000 }));
+            assert.deepEqual(chapterList(metadata), expected);
+            assert.strictEqual(metadata.format.chapters.at(-1).end, 65_000);
+            assert.strictEqual(metadata.format.duration, 90);
+          });
+
+          it(`preserves zero-duration QuickTime samples (${stream ? 'stream' : 'buffer'})`, async () => {
+            const metadata = await parse(
+              audiobook({
+                chapterTiming: [
+                  [1, 0],
+                  [2, 30_000]
+                ]
+              })
+            );
+            assert.deepEqual(
+              metadata.format.chapters.map(({ start, end }) => ({ start, end })),
+              [
+                { start: 0, end: 0 },
+                { start: 0, end: 30_000 },
+                { start: 30_000, end: 60_000 }
+              ]
+            );
+          });
+
+          it(`derives Nero's final end from the movie rather than audio duration (${stream ? 'stream' : 'buffer'})`, async () => {
+            const observed: mm.IChapter[][] = [];
+            const metadata = await parse(audiobook({ refs: [], neroVersion: 1, movieDuration: 100_001 }), {
+              observer(event) {
+                if (event.tag.type === 'format' && event.tag.id === 'chapters') {
+                  assert.strictEqual(event.tag.value, event.metadata.format.chapters);
+                  observed.push(event.metadata.format.chapters.map(chapter => ({ ...chapter })));
+                }
+              }
+            });
+            assert.strictEqual(metadata.format.duration, 90);
+            assert.strictEqual(metadata.format.chapters.at(-1).end, 1_000_010_000);
+            assert.deepEqual(observed, [metadata.format.chapters]);
+          });
+
+          for (const mediaDuration of [0, 0xffffffff]) {
+            it(`omits Nero's final end when duration=${mediaDuration} is unknown (${stream ? 'stream' : 'buffer'})`, async () => {
+              const metadata = await parse(audiobook({ refs: [], neroVersion: 1, mediaDuration }));
+              assert.isUndefined(metadata.format.duration);
+              assert.deepEqual(
+                metadata.format.chapters.map(chapter => chapter.end),
+                [125_000_000, undefined]
+              );
+            });
+          }
+
+          it(`omits an unsafe Nero final end (${stream ? 'stream' : 'buffer'})`, async () => {
+            const metadata = await parse(
+              audiobook({ refs: [], neroVersion: 1, version: 1, mediaDuration: 2_000_000_000_000 })
+            );
+            assert.isDefined(metadata.format.duration);
+            assert.deepEqual(
+              metadata.format.chapters.map(chapter => chapter.end),
+              [125_000_000, undefined]
+            );
+          });
+
+          for (const neroVersion of [0, 1]) {
+            it(`retains limited Nero v${neroVersion} chapters when the next timestamp is unsafe (${stream ? 'stream' : 'buffer'})`, async () => {
+              const baseline = await parse(audiobook({ refs: [], neroVersion }), { maxChapterCount: 1 });
+              const metadata = await parse(
+                audiobook({ refs: [], neroVersion, neroStarts: [0, Number.MAX_SAFE_INTEGER + 1] }),
+                { maxChapterCount: 1 }
+              );
+              assert.deepEqual(chapterList(metadata), [
+                { title: 'Prelude', start: 0, end: undefined, timeScale: 10_000_000 }
+              ]);
+              // A known file duration must not replace an unavailable look-ahead boundary.
+              assert.strictEqual(metadata.format.duration, 90);
+              // Unknown-size streams may also report an EOF warning for this synthetic fixture.
+              assert.deepEqual(metadata.quality.warnings, baseline.quality.warnings);
+              assert.includeDeepMembers(metadata.quality.warnings, [
+                { message: 'Chapter count exceeds the 1 chapter limit' }
+              ]);
+            });
+
+            it(`rejects an unsafe retained Nero v${neroVersion} timestamp (${stream ? 'stream' : 'buffer'})`, async () => {
+              await rejects(
+                parse(audiobook({ refs: [], neroVersion, neroStarts: [0, Number.MAX_SAFE_INTEGER + 1] }), {
+                  maxChapterCount: 2
+                }),
+                error =>
+                  error instanceof Mp4ContentError &&
+                  /Chapter start exceeds Number.MAX_SAFE_INTEGER/.test(error.message)
+              );
+            });
+          }
+
+          for (const starts of [
+            [0, 0],
+            [125_000_000, 0],
+            [0, 1_000_000_000]
+          ]) {
+            it(`does not sort or fabricate Nero ends for starts=${starts} (${stream ? 'stream' : 'buffer'})`, async () => {
+              const metadata = await parse(audiobook({ refs: [], neroVersion: 1, neroStarts: starts }));
+              assert.deepEqual(
+                metadata.format.chapters.map(chapter => chapter.start),
+                starts
+              );
+              assert.deepEqual(
+                metadata.format.chapters.map(chapter => chapter.end),
+                [starts[1] > starts[0] ? starts[1] : undefined, starts[1] < 900_000_000 ? 900_000_000 : undefined]
+              );
+            });
+          }
+
+          it(`does not extend a truncated Nero list to the file duration (${stream ? 'stream' : 'buffer'})`, async () => {
+            const buffer = audiobook({ refs: [], neroVersion: 1 });
+            // Declare a third entry without adding its bytes, retaining valid media offsets.
+            buffer[buffer.indexOf('chpl') + 12] = 3;
+            const metadata = await parse(buffer);
+            assert.deepEqual(
+              metadata.format.chapters.map(chapter => chapter.end),
+              [125_000_000, undefined]
+            );
+          });
+        }
+
         for (const trailing of [false, true]) {
           for (const offset64 of [false, true]) {
             it(`reads grouped samples with ${offset64 ? 'co64' : 'stco'} and ${trailing ? 'trailing' : 'leading'} moov`, async () => {
@@ -4148,8 +4460,8 @@ describe('Parse MPEG-4', () => {
         it('uses fixed sample sizes and the declared sample count', async () => {
           const metadata = await mm.parseBuffer(audiobook({ fixed: true }), 'audio/mp4', { includeChapters: true });
           assert.deepEqual(chapterList(metadata), [
-            { title: 'Chapter 1', start: 0, timeScale: 1_000 },
-            { title: 'Chapter 2', start: 10_000, timeScale: 1_000 }
+            { title: 'Chapter 1', start: 0, end: 10_000, timeScale: 1_000 },
+            { title: 'Chapter 2', start: 10_000, end: 20_000, timeScale: 1_000 }
           ]);
         });
         it('reads version 1 track and media headers', async () => {
@@ -4226,6 +4538,7 @@ describe('Parse MPEG-4', () => {
                   : await mm.parseStream(Readable.from([data], { objectMode: false }), 'audio/mp4', options);
               assert.lengthOf(metadata.format.chapters, Math.min(count, limit));
               assert.strictEqual(metadata.format.chapters.at(-1)?.start, (Math.min(count, limit) - 1) * 1000);
+              assert.strictEqual(metadata.format.chapters.at(-1)?.end, Math.min(count, limit) * 1000);
               assert.strictEqual(
                 metadata.quality.warnings.some(warning => warning.message.includes('chapter limit')),
                 count > limit
@@ -4349,7 +4662,9 @@ describe('Parse MPEG-4', () => {
             Buffer.from('Cha')
           ]);
           const buffer = Buffer.concat([Buffer.from('prefix'), payload, Buffer.from('pter 1')]);
-          assert.deepEqual(new ChapterListAtom(payload.length).get(buffer, 6), [expectedNero[0]]);
+          const token = new ChapterListAtom(payload.length);
+          assert.deepEqual(token.get(buffer, 6), [{ title: 'Prelude', start: 0, timeScale: 10_000_000 }]);
+          assert.isFalse(token.isComplete);
         });
         it('accepts the largest exact Nero timestamp and rejects an inexact one', () => {
           const exact = BigInt(Number.MAX_SAFE_INTEGER);
@@ -4363,6 +4678,41 @@ describe('Parse MPEG-4', () => {
             /Chapter start exceeds Number.MAX_SAFE_INTEGER/
           );
         });
+
+        for (const version of [0, 1]) {
+          for (const maxChapterCount of [1, 2]) {
+            it(`preserves ${maxChapterCount} Nero v${version} chapters when only the look-ahead timestamp is unsafe`, () => {
+              const payload = Buffer.concat([
+                Buffer.from([version, 0, 0, 0]),
+                ...(version ? [u32(0)] : []),
+                Buffer.from([maxChapterCount + 1]),
+                ...Array.from({ length: maxChapterCount }, (_, index) =>
+                  Buffer.concat([u64(BigInt(index)), Buffer.from([0])])
+                ),
+                u64(BigInt(Number.MAX_SAFE_INTEGER) + 1n),
+                Buffer.from([0])
+              ]);
+              let warnings = 0;
+              const token = new ChapterListAtom(payload.length, maxChapterCount, () => ++warnings);
+              assert.deepEqual(
+                token.get(payload, 0),
+                Array.from({ length: maxChapterCount }, (_, index) => ({
+                  title: '',
+                  start: index,
+                  timeScale: 10_000_000,
+                  ...(index + 1 < maxChapterCount ? { end: index + 1 } : {})
+                }))
+              );
+              assert.isFalse(token.isComplete);
+              assert.strictEqual(warnings, 1);
+              assert.throws(
+                () => new ChapterListAtom(payload.length, maxChapterCount + 1).get(payload, 0),
+                /Chapter start exceeds Number.MAX_SAFE_INTEGER/
+              );
+            });
+          }
+        }
+
         for (const missing of ['timing', 'timing entries', 'chunk entries'] as const) {
           for (const neroVersion of [undefined, 1]) {
             it(`${neroVersion === undefined ? 'rejects' : 'falls back to Nero for'} an incomplete chapter ${missing} table`, async () => {
@@ -4402,36 +4752,44 @@ describe('Parse MPEG-4', () => {
             error => error instanceof Mp4ContentError && /Chapter chunk exceeding media data bounds/.test(error.message)
           );
         });
-        for (const size of [0, 1, 64 * 1024 + 1]) {
-          it(`retains the timestamp without reading a ${size}-byte chapter title sample`, async () => {
-            let buffer = audiobook({ chapterCount: 1, trailing: true });
-            if (size > 3) {
-              const padding = Buffer.alloc(size - 3);
-              const moov = buffer.indexOf('moov') - 4;
-              const mdat = buffer.indexOf('mdat') - 4;
-              buffer.writeUInt32BE(buffer.readUInt32BE(mdat) + padding.length, mdat);
-              buffer = Buffer.concat([buffer.subarray(0, moov), padding, buffer.subarray(moov)]);
+        const titleReads = (buffer: Buffer) => {
+          const tokenizer = fromBuffer(buffer, { fileInfo: { mimeType: 'audio/mp4' } });
+          const readToken = tokenizer.readToken.bind(tokenizer);
+          const lengths: number[] = [];
+          tokenizer.readToken = (token, position) => {
+            if (token instanceof ChapterText) {
+              lengths.push(token.len);
             }
+            return readToken(token, position);
+          };
+          return { tokenizer, lengths };
+        };
+        for (const size of [0, 1]) {
+          it(`retains the timestamp without reading a ${size}-byte chapter title sample`, async () => {
+            const buffer = audiobook({ chapterCount: 1, trailing: true });
             const at = buffer.indexOf('stsz', buffer.indexOf('stsz') + 4) + 16;
             buffer.writeUInt32BE(size, at);
-            const tokenizer = fromBuffer(buffer, {
-              fileInfo: { mimeType: 'audio/mp4' }
-            });
-            const readToken = tokenizer.readToken.bind(tokenizer);
-            let titleReads = 0;
-            tokenizer.readToken = (token, position) => {
-              if (token instanceof ChapterText) {
-                ++titleReads;
-              }
-              return readToken(token, position);
-            };
-            const metadata = await mm.parseFromTokenizer(tokenizer, {
-              includeChapters: true
-            });
-            assert.deepEqual(chapterList(metadata), [{ title: '', start: 0, timeScale: 1_000 }]);
-            assert.strictEqual(titleReads, 0);
+            const { tokenizer, lengths } = titleReads(buffer);
+            const metadata = await mm.parseFromTokenizer(tokenizer, { includeChapters: true });
+            assert.deepEqual(chapterList(metadata), [{ title: '', start: 0, end: 1_000, timeScale: 1_000 }]);
+            assert.deepEqual(lengths, []);
           });
         }
+        it('reads only the title of an oversized chapter title sample', async () => {
+          let buffer = audiobook({ chapterCount: 1, trailing: true });
+          const expected = chapterList(await mm.parseBuffer(buffer, 'audio/mp4', { includeChapters: true }));
+          const size = 128 * 1024;
+          const padding = Buffer.alloc(size - 3);
+          const moov = buffer.indexOf('moov') - 4;
+          const mdat = buffer.indexOf('mdat') - 4;
+          buffer.writeUInt32BE(buffer.readUInt32BE(mdat) + padding.length, mdat);
+          buffer = Buffer.concat([buffer.subarray(0, moov), padding, buffer.subarray(moov)]);
+          const at = buffer.indexOf('stsz', buffer.indexOf('stsz') + 4) + 16;
+          buffer.writeUInt32BE(size, at);
+          const metadata = await mm.parseBuffer(buffer, 'audio/mp4', { includeChapters: true });
+          assert.notStrictEqual(expected?.[0].title, '');
+          assert.deepEqual(chapterList(metadata), expected);
+        });
         for (const header of ['missing', 'zero timescale']) {
           for (const version of [0, 1]) {
             for (const stream of [false, true]) {
@@ -4495,5 +4853,380 @@ describe('Parse MP4 with an atom that runs past the end of the file', () => {
         error instanceof Mp4ContentError &&
         error.message === "Atom 'mdat' at offset 16 exceeds remaining bytes: 32 > 12"
     );
+  });
+});
+
+describe('bounded QuickTime chapter edits', () => {
+  function delayedEdit(duration: bigint, version = 1, mediaDuration = 1n): Buffer {
+    const width = version ? 8 : 4;
+    const size = 2 * width + 4;
+    const bytes = Buffer.alloc(8 + 2 * size);
+    bytes[0] = version;
+    bytes.writeUInt32BE(2, 4);
+    if (version) {
+      bytes.writeBigUInt64BE(duration, 8);
+      bytes.writeBigInt64BE(-1n, 16);
+      bytes.writeBigUInt64BE(mediaDuration, 8 + size);
+    } else {
+      bytes.writeUInt32BE(Number(duration), 8);
+      bytes.writeInt32BE(-1, 12);
+      bytes.writeUInt32BE(Number(mediaDuration), 8 + size);
+    }
+    bytes.writeUInt32BE(0x10000, 8 + 2 * width);
+    bytes.writeUInt32BE(0x10000, 8 + size + 2 * width);
+    return bytes;
+  }
+
+  it.each([0, 1])('maps exact mixed-scale v%s delays without floating-point rounding', version => {
+    expect(chapterEditBounds(delayedEdit(15n, version), 15, 1000).start).toBe(1000);
+    expect(chapterEditBounds(delayedEdit(19n, version), 19, 1000).start).toBe(1000);
+    expect(() => chapterEditBounds(delayedEdit(1n, version), 3, 2)).toThrow('Unsafe chapter edit timestamp');
+  });
+
+  it('checks divisibility and safe-integer bounds before converting large delays', () => {
+    const maximum = BigInt(Number.MAX_SAFE_INTEGER);
+    expect(chapterEditBounds(delayedEdit(maximum, 1, 0n), 1000, 1000).start).toBe(Number.MAX_SAFE_INTEGER);
+    expect(chapterEditBounds(delayedEdit(maximum + 1n), 2, 1).start).toBe(Number((maximum + 1n) / 2n));
+    expect(chapterEditBounds(delayedEdit(maximum - 1n), 3, 2).start).toBe(Number(((maximum - 1n) * 2n) / 3n));
+    expect(() => chapterEditBounds(delayedEdit(maximum), 3, 2)).toThrow('Unsafe chapter edit timestamp');
+    expect(() => chapterEditBounds(delayedEdit(maximum), 1, 2)).toThrow('Unsafe chapter edit timestamp');
+  });
+
+  it.each([0, 1])('retains a v%s edit end between media ticks', version => {
+    expect(chapterEditBounds(delayedEdit(2n, version, 3n), 2, 1)).toEqual({ start: 1, endTick: 2, endRemainder: 1 });
+  });
+
+  it('checks the combined delay and media duration before converting the end', () => {
+    const maximum = BigInt(Number.MAX_SAFE_INTEGER);
+    expect(chapterEditBounds(delayedEdit(maximum - 1n), 1, 1)).toEqual({
+      start: Number(maximum - 1n),
+      endTick: Number(maximum),
+      endRemainder: 0
+    });
+    expect(() => chapterEditBounds(delayedEdit(maximum), 1, 1)).toThrow('Unsafe chapter edit timestamp');
+    expect(() => chapterEditBounds(delayedEdit(0n, 1, maximum + 1n), 1, 1)).toThrow('Unsafe chapter edit timestamp');
+  });
+
+  it.each([0, 1])('maps a v%s delayed edit list without loss of ticks', version => {
+    const width = version ? 8 : 4;
+    const size = 2 * width + 4;
+    const bytes = Buffer.alloc(8 + 2 * size);
+    bytes[0] = version;
+    bytes.writeUInt32BE(2, 4);
+    if (version) {
+      bytes.writeBigUInt64BE(1250n, 8);
+      bytes.writeBigInt64BE(-1n, 16);
+      bytes.writeBigUInt64BE(7750n, 8 + size);
+    } else {
+      bytes.writeUInt32BE(1250, 8);
+      bytes.writeInt32BE(-1, 12);
+      bytes.writeUInt32BE(7750, 8 + size);
+    }
+    bytes.writeUInt32BE(0x10000, 8 + 2 * width);
+    bytes.writeUInt32BE(0x10000, 8 + size + 2 * width);
+    expect(chapterEditBounds(bytes, 1000, 1000)).toEqual({ start: 1250, endTick: 9000, endRemainder: 0 });
+    bytes.writeUInt32BE(0, 8 + size + 2 * width);
+    expect(() => chapterEditBounds(bytes, 1000, 1000)).toThrow('Unsupported chapter edit list');
+  });
+  it.each([null, new Uint8Array(7), new Uint8Array(48)])('rejects malformed or unsupported lists', data => {
+    expect(() => chapterEditBounds(data, 1000, 1000)).toThrow('Unsupported chapter edit list');
+  });
+  it('rejects an edit which does not start at media time zero', () => {
+    const bytes = Buffer.alloc(20);
+    bytes.writeUInt32BE(1, 4);
+    bytes.writeUInt32BE(1000, 8);
+    bytes.writeInt32BE(5, 12);
+    bytes.writeUInt32BE(0x10000, 16);
+    expect(() => chapterEditBounds(bytes, 1000, 1000)).toThrow('Unsupported chapter edit list');
+  });
+});
+
+describe('QuickTime chapter edit parsing', () => {
+  const fixture = (name = 'chapters-leading') => fs.promises.readFile(path.join(mp4Samples, `${name}.m4b`));
+  /**
+   * Muxed by FFmpeg: the movie and the chapter media both count 22050 ticks a second.
+   * The chapter track holds three samples, and one edit which presents all of them from media time zero.
+   */
+  const chapterFixture = () => fixture('quicktime-chapters');
+  const second = 22050;
+  const isChapterEdit = (box: { type: string }, payload: Uint8Array) =>
+    // The edit of the audio track starts at media time 1024
+    box.type === 'elst' && Token.UINT32_BE.get(payload, 4) === 1 && Token.UINT32_BE.get(payload, 12) === 0;
+  const parse = (data: Uint8Array, stream: boolean, includeChapters = true) =>
+    stream
+      ? mm.parseStream(Readable.from([data], { objectMode: false }), 'audio/mp4', { includeChapters })
+      : mm.parseBuffer(data, 'audio/mp4', { includeChapters });
+
+  it.each([
+    ...[0, 1].flatMap(version =>
+      [false, true].flatMap(stream =>
+        [false, true].flatMap(delayed =>
+          [0, 2 * second, 3 * second, 7 * second].map(duration => ({
+            version,
+            stream,
+            delayed,
+            duration,
+            nearLimit: false
+          }))
+        )
+      )
+    ),
+    ...[false, true].flatMap(stream =>
+      [false, true].map(nearLimit => ({ version: 1, stream, delayed: true, duration: 0.25, nearLimit }))
+    )
+  ])('honors the selected chapter edit interval: %j', async ({ version, stream, delayed, duration, nearLimit }) => {
+    const input = await chapterFixture();
+    const delay = nearLimit ? Number.MAX_SAFE_INTEGER - 1 : delayed ? 2 * second : 0;
+    const fractional = !Number.isInteger(duration);
+    const data = alter(input, (box, payload) => {
+      if (fractional && box.type === 'mvhd') {
+        const header = Buffer.from(payload);
+        header.writeUInt32BE(4 * second, 12);
+        return header;
+      }
+      if (!fractional && box.type === 'tkhd' && (Token.UINT24_BE.get(payload, 1) & 1) === 0) {
+        const header = Buffer.from(payload);
+        header.writeUInt32BE(delay + duration, 20);
+        return header;
+      }
+      if (!isChapterEdit(box, payload)) {
+        return payload;
+      }
+      const width = version ? 8 : 4;
+      const size = 2 * width + 4;
+      const count = delayed ? 2 : 1;
+      const edit = Buffer.alloc(8 + count * size);
+      edit[0] = version;
+      edit.writeUInt32BE(count, 4);
+      for (let i = 0; i < count; i++) {
+        const empty = delayed && i === 0;
+        const offset = 8 + i * size;
+        if (version) {
+          const ticks = fractional
+            ? empty
+              ? BigInt(delay) * 4n
+              : BigInt(duration * 4)
+            : BigInt(empty ? delay : duration);
+          edit.writeBigUInt64BE(ticks, offset);
+          edit.writeBigInt64BE(empty ? -1n : 0n, offset + width);
+        } else {
+          edit.writeUInt32BE(empty ? delay : duration, offset);
+          edit.writeInt32BE(empty ? -1 : 0, offset + width);
+        }
+        edit.writeUInt32BE(0x10000, offset + 2 * width);
+      }
+      return edit;
+    });
+    const metadata = await parse(data, stream);
+    expect(metadata.format.sampleRate).toBe(second);
+    const selected = [
+      { title: 'Opening', start: 0, end: 3 * second },
+      { title: 'Middle', start: 3 * second, end: 7 * second },
+      { title: 'Finale', start: 7 * second, end: 9 * second }
+    ]
+      .filter(chapter => chapter.start < duration)
+      .map(chapter => ({
+        title: chapter.title,
+        start: delay + chapter.start,
+        end: nearLimit ? undefined : delay + Math.min(chapter.end, duration),
+        timeScale: second
+      }));
+    expect(
+      metadata.common.chapters?.map(({ title, start, end, timeScale }) => ({ title, start, end, timeScale }))
+    ).toEqual(selected);
+    expect(metadata.common.chapters?.map(chapter => chapter.sampleOffset)).toEqual(
+      selected.map(chapter =>
+        // The audio rate equals the chapter time scale: also near the safe integer limit the offset is the start
+        nearLimit ? chapter.start : Math.round((chapter.start / chapter.timeScale) * metadata.format.sampleRate!)
+      )
+    );
+    expect(metadata.quality.warnings.some(warning => warning.message.startsWith('Cannot map chapter edit list:'))).toBe(
+      false
+    );
+    if (duration === 0) {
+      // The rule for a Nero list is not changed by an edit: it is used when the chapter track gives no titled chapter
+      const nero = await fixture('chapters-nero');
+      const list = find(nero, 'chpl')[0];
+      const withNero = await parse(Buffer.concat([data, nero.subarray(list.start, list.end)]), stream);
+      expect(withNero.common.chapters?.map(chapter => chapter.title)).toEqual(
+        (await parse(nero, stream)).common.chapters?.map(chapter => chapter.title)
+      );
+    }
+  });
+
+  it.each([false, true])(
+    'keeps a last chapter without duration which starts at the end of the edit (stream=%s)',
+    async stream => {
+      // As in an Audible audiobook: the last chapter sample has no duration, and the edit ends where it starts
+      const data = alter(await chapterFixture(), (box, payload) => {
+        if (box.type === 'stts' && Token.UINT32_BE.get(payload, 4) === 3) {
+          const table = Buffer.from(payload);
+          table.writeUInt32BE(0, 8 + 2 * 8 + 4);
+          return table;
+        }
+        if (box.type === 'tkhd' && (Token.UINT24_BE.get(payload, 1) & 1) === 0) {
+          const header = Buffer.from(payload);
+          header.writeUInt32BE(7 * second, 20);
+          return header;
+        }
+        if (isChapterEdit(box, payload)) {
+          const edit = Buffer.from(payload);
+          edit.writeUInt32BE(7 * second, 8);
+          return edit;
+        }
+        return payload;
+      });
+      const metadata = await parse(data, stream);
+      expect(
+        metadata.common.chapters?.map(({ title, start, end, timeScale }) => ({ title, start, end, timeScale }))
+      ).toEqual([
+        { title: 'Opening', start: 0, end: 3 * second, timeScale: second },
+        { title: 'Middle', start: 3 * second, end: 7 * second, timeScale: second },
+        { title: 'Finale', start: 7 * second, end: undefined, timeScale: second }
+      ]);
+      // The fixture ends inside its media data, which a stream reports as it does without the change
+      expect(metadata.quality.warnings).toEqual((await parse(await chapterFixture(), stream)).quality.warnings);
+    }
+  );
+
+  it.each([false, true])(
+    'drops a chapter without duration which starts after the end of the edit (stream=%s)',
+    async stream => {
+      // The edit ends inside the second chapter, and the last chapter, without duration, starts after it
+      const data = alter(await chapterFixture(), (box, payload) => {
+        if (box.type === 'stts' && Token.UINT32_BE.get(payload, 4) === 3) {
+          const table = Buffer.from(payload);
+          table.writeUInt32BE(0, 8 + 2 * 8 + 4);
+          return table;
+        }
+        if (box.type === 'tkhd' && (Token.UINT24_BE.get(payload, 1) & 1) === 0) {
+          const header = Buffer.from(payload);
+          header.writeUInt32BE(5 * second, 20);
+          return header;
+        }
+        if (isChapterEdit(box, payload)) {
+          const edit = Buffer.from(payload);
+          edit.writeUInt32BE(5 * second, 8);
+          return edit;
+        }
+        return payload;
+      });
+      const metadata = await parse(data, stream);
+      expect(metadata.common.chapters?.map(({ title, end }) => ({ title, end }))).toEqual([
+        { title: 'Opening', end: 3 * second },
+        { title: 'Middle', end: 5 * second }
+      ]);
+    }
+  );
+
+  it.each([false, true])('recovers inside a validated unrelated edts boundary (stream=%s)', async stream => {
+    const data = Buffer.from(await chapterFixture());
+    const baseline = await parse(data, stream);
+    const audio = find(data, 'trak')[0];
+    const edit = descendants(data, audio.start + audio.header, audio.end).find(box => box.type === 'edts')!;
+    const child = edit.start + edit.header;
+    // One valid child leaves a truncated four-byte header inside the bounded edts.
+    data.writeUInt32BE(edit.end - child - 4, child);
+    data.write('free', child + 4);
+    const metadata = await parse(data, stream);
+    expect(baseline.common.chapters?.map(chapter => chapter.title)).toEqual(['Opening', 'Middle', 'Finale']);
+    expect(metadata.common.chapters).toEqual(baseline.common.chapters);
+    expect(metadata.quality.warnings).toEqual(baseline.quality.warnings);
+  });
+
+  it.each([false, true])('still rejects an edts that exceeds its outer track boundary (stream=%s)', async stream => {
+    const data = Buffer.from(await fixture());
+    const audio = find(data, 'trak')[0];
+    const edit = descendants(data, audio.start + audio.header, audio.end).find(box => box.type === 'edts')!;
+    data.writeUInt32BE(audio.end - edit.start + 8, edit.start);
+    await expect(parse(data, stream)).rejects.toThrow("Atom 'edts'");
+  });
+
+  it.each([false, true])('retains track-scoped ilst metadata named edts (stream=%s)', async stream => {
+    let track = 0;
+    const item = atom(
+      'edts',
+      atom('data', Buffer.concat([Buffer.from([0, 0, 0, 1, 0, 0, 0, 0]), Buffer.from('Metadata value')]))
+    );
+    const metadataBox = atom('udta', atom('meta', Buffer.concat([Buffer.alloc(4), atom('ilst', item)])));
+    const data = alter(await fixture(), (box, payload) =>
+      box.type === 'trak' && ++track === 1 ? Buffer.concat([payload, metadataBox]) : payload
+    );
+    for (const includeChapters of [false, true]) {
+      const metadata = await parse(data, stream, includeChapters);
+      expect(metadata.native.iTunes).toContainEqual({ id: 'edts', value: 'Metadata value' });
+    }
+  });
+
+  it.each(
+    [false, true].flatMap(stream => [
+      { stream, edit: 'half-rate' },
+      { stream, edit: 'oversized' }
+    ])
+  )('retains unedited timestamps with a warning when valid edits cannot be mapped: %j', async ({ stream, edit }) => {
+    const changed = alter(await chapterFixture(), (box, payload) => {
+      if (!isChapterEdit(box, payload)) {
+        return payload;
+      }
+      if (edit === 'oversized') {
+        // Three version 1 entries: more than the two entries the reader retains
+        const bytes = Buffer.alloc(8 + 3 * 20);
+        bytes[0] = 1;
+        bytes.writeUInt32BE(3, 4);
+        return bytes;
+      }
+      const bytes = Buffer.from(payload);
+      bytes.writeUInt32BE(0x8000, bytes.length - 4); // A valid half-rate edit, unsupported by the mapper.
+      return bytes;
+    });
+    const metadata = await parse(changed, stream);
+    expect(metadata.common.chapters?.map(({ title, start, end }) => ({ title, start, end }))).toEqual([
+      { title: 'Opening', start: 0, end: 3 * second },
+      { title: 'Middle', start: 3 * second, end: 7 * second },
+      { title: 'Finale', start: 7 * second, end: 9 * second }
+    ]);
+    expect(metadata.quality.warnings.some(warning => warning.message.startsWith('Cannot map chapter edit list:'))).toBe(
+      true
+    );
+
+    // The edit list does not change the choice: the titled chapter track is used, also next to a Nero list
+    const nero = await fixture('chapters-nero');
+    const list = find(nero, 'chpl')[0];
+    const withNero = await parse(Buffer.concat([changed, nero.subarray(list.start, list.end)]), stream);
+    expect(withNero.common.chapters).toEqual(metadata.common.chapters);
+  });
+
+  it('reports a stream which ends inside an edit list', async () => {
+    const input = await chapterFixture();
+    const list = find(input, 'elst')[0];
+    await expect(parse(input.subarray(0, list.start + list.header + 6), true)).rejects.toThrow(EndOfStreamError);
+  });
+
+  describe('chapter track which cannot be read', () => {
+    /** Two samples of one byte, each as long as the safe integer range */
+    const read = (chapterEdits?: unknown) => {
+      const parser = new MP4Parser(new MetadataCollector({}), fromBuffer(new Uint8Array(2)), { includeChapters: true });
+      Reflect.set(parser, 'movieHeader', { timeScale: 1 });
+      const track = {
+        media: { header: { timeScale: 1 } },
+        sampleCount: 2,
+        timeToSampleTable: [{ count: 2, duration: Number.MAX_SAFE_INTEGER }],
+        sampleToChunkTable: [{ firstChunk: 1, samplesPerChunk: 2 }],
+        chunkOffsetTable: [0],
+        sampleSize: 1,
+        sampleSizeTable: [],
+        chapterEdits
+      };
+      return Reflect.get(parser, 'parseChapterTrack').call(parser, track, [{ offset: 0, end: 2 }], false);
+    };
+
+    it('rejects a chapter which ends beyond the safe integer range', async () => {
+      await expect(read()).rejects.toThrow('Chapter end exceeds Number.MAX_SAFE_INTEGER');
+    });
+
+    it('does not report an unexpected failure of the edit mapping as an edit list which cannot be mapped', async () => {
+      // Not bytes: reading the entry count fails
+      await expect(read({ length: 20 })).rejects.toThrow(TypeError);
+    });
   });
 });

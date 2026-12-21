@@ -1,13 +1,14 @@
-import debugInit from 'debug';
+import { createDebug } from 'obug';
 import { getMaxMetadataEntries, validateAllocation } from '../../common/Allocation.js';
 import type { INativeMetadataCollector } from '../../common/MetadataCollector.js';
 import { makeUnexpectedFileContentError } from '../../ParseError.js';
 import type { IOptions } from '../../type.js';
 import type { IPageConsumer, IPageHeader } from '../OggToken.js';
-import { CommonHeader, IdentificationHeader, type IVorbisPicture, VorbisPictureToken } from './Vorbis.js';
+import { CommonHeader, IdentificationHeader, type IVorbisPicture } from './Vorbis.js';
 import { VorbisDecoder } from './VorbisDecoder.js';
+import { addVorbisTag } from './VorbisTag.js';
 
-const debug = debugInit('music-metadata:parser:ogg:vorbis1');
+const debug = createDebug('music-metadata:parser:ogg:vorbis1');
 
 export class VorbisContentError extends makeUnexpectedFileContentError('Vorbis') {}
 
@@ -103,42 +104,24 @@ export class VorbisStream implements IPageConsumer {
     return tag.len;
   }
 
-  public async addTag(id: string, value: string | IVorbisPicture): Promise<void> {
-    if (id === 'METADATA_BLOCK_PICTURE' && typeof value === 'string') {
-      if (this.options.skipCovers) {
-        debug('Ignore picture');
-        return;
-      }
-      try {
-        value = VorbisPictureToken.fromBase64(value);
-      } catch (error) {
-        if (typeof error === 'object' && error !== null && 'name' in error && error.name === 'InvalidCharacterError') {
-          this.metadata.addWarning('Invalid base64 in METADATA_BLOCK_PICTURE; picture skipped');
-          return;
-        }
-        throw error;
-      }
-      debug(`Push picture: id=${id}, format=${value.format}`);
-    } else {
-      debug(`Push tag: id=${id}, value=${value}`);
-    }
-
-    await this.metadata.addTag('vorbis', id, value);
+  public addTag(id: string, value: string | IVorbisPicture): Promise<void> {
+    return addVorbisTag(this.metadata, this.options, id, value);
   }
 
-  public calculateDuration(enfOfStream: boolean) {
+  /**
+   * @param endOfStream True if the end of the source was reached
+   * @param lastPageHeader Header of the final page, if it was not the last page parsed
+   */
+  public calculateDuration(endOfStream: boolean, lastPageHeader = this.lastPageHeader) {
     if (
-      this.lastPageHeader &&
-      (enfOfStream || this.lastPageHeader.headerType.lastPage) &&
+      lastPageHeader &&
+      (endOfStream || lastPageHeader.headerType.lastPage) &&
       this.metadata.format.sampleRate &&
-      this.lastPageHeader.absoluteGranulePosition >= 0
+      lastPageHeader.absoluteGranulePosition >= 0
     ) {
       // Calculate duration
-      this.metadata.setFormat('numberOfSamples', this.lastPageHeader.absoluteGranulePosition);
-      this.metadata.setFormat(
-        'duration',
-        this.lastPageHeader.absoluteGranulePosition / this.metadata.format.sampleRate
-      );
+      this.metadata.setFormat('numberOfSamples', lastPageHeader.absoluteGranulePosition);
+      this.metadata.setFormat('duration', lastPageHeader.absoluteGranulePosition / this.metadata.format.sampleRate);
     }
   }
 

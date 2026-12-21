@@ -59,7 +59,7 @@ function flac(blocks: [number, Buffer][], audio = Buffer.alloc(8192, 0xee)): Buf
 async function metadata(data: Buffer, options: IOptions = {}) {
   const tokenizer = fromBuffer(data);
   const collector = new MetadataCollector(options);
-  await new FlacParser(collector, tokenizer, options).postId3v2Parse();
+  await new FlacParser(collector, tokenizer, options).parseAudioData();
   return { tokenizer, result: collector.toCommonMetadata() };
 }
 
@@ -78,7 +78,7 @@ describe('FLAC metadata read-ahead', () => {
     const read = vi.spyOn(tokenizer, 'readBuffer');
     const peek = vi.spyOn(tokenizer, 'peekBuffer');
     const collector = new MetadataCollector({});
-    await new FlacParser(collector, tokenizer, {}).postId3v2Parse();
+    await new FlacParser(collector, tokenizer, {}).parseAudioData();
     assert.lengthOf(peek.mock.calls, 1);
     assert.strictEqual(peek.mock.calls[0][0].length, 4096);
     assert.lengthOf(read.mock.calls, 0);
@@ -129,7 +129,7 @@ describe('FLAC metadata read-ahead', () => {
     });
     const peek = vi.spyOn(tokenizer, 'peekBuffer');
     try {
-      await new FlacParser(new MetadataCollector({}), tokenizer, {}).postId3v2Parse();
+      await new FlacParser(new MetadataCollector({}), tokenizer, {}).parseAudioData();
       assert.lengthOf(peek.mock.calls, 0);
       assert.strictEqual(tokenizer.position, input.length - 8192);
     } finally {
@@ -145,7 +145,7 @@ describe('FLAC metadata read-ahead', () => {
     const tokenizer = fromBuffer(input);
     delete tokenizer.fileInfo.size;
     const collector = new MetadataCollector({});
-    await new FlacParser(collector, tokenizer, {}).postId3v2Parse();
+    await new FlacParser(collector, tokenizer, {}).parseAudioData();
     assert.strictEqual(collector.common.title, 'Buffered FLAC');
     assert.strictEqual(collector.format.duration, 1);
     assert.strictEqual(tokenizer.position, input.length - 8192);
@@ -194,6 +194,46 @@ describe('FLAC metadata read-ahead', () => {
     assert.deepEqual(result.quality.warnings, [{ message: 'Unknown block type: 125' }]);
   });
 
+  // Within and beyond the read-ahead window
+  for (const padding of [0, 8000]) {
+    it(`skips malformed pictures with a warning and keeps the other blocks (${padding} more bytes)`, async () => {
+      const mimeOnly = Buffer.alloc(32 + padding);
+      mimeOnly.writeUInt32BE(24 + padding, 4);
+      const description = Buffer.concat([picture(), Buffer.alloc(padding)]);
+      description.writeUInt32BE(0xffffffff, 18);
+      const data = flac([
+        [BlockType.PICTURE, Buffer.alloc(0)],
+        [BlockType.PICTURE, Buffer.alloc(3)],
+        [BlockType.PICTURE, mimeOnly],
+        [BlockType.VORBIS_COMMENT, comments('TITLE=After malformed covers')],
+        [BlockType.PICTURE, picture()],
+        [BlockType.PICTURE, description]
+      ]);
+      const { result, tokenizer } = await metadata(data);
+      assert.strictEqual(result.common.title, 'After malformed covers');
+      assert.lengthOf(result.common.picture ?? [], 1);
+      assert.strictEqual(result.format.duration, 1);
+      assert.strictEqual(tokenizer.position, data.length - 8192);
+      assert.deepEqual(
+        result.quality.warnings.map(({ message }) => message.replace(/: .*/, '')),
+        new Array(4).fill('Malformed FLAC picture skipped')
+      );
+    });
+  }
+
+  it('still rejects a picture block which is cut off by the end of the file', async () => {
+    const data = flac([[BlockType.PICTURE, picture()]], Buffer.alloc(0));
+    await rejects(metadata(data.subarray(0, data.length - 10)), EndOfStreamError);
+  });
+
+  it('gives a reserved picture type as Other', async () => {
+    const reserved = picture();
+    reserved.writeUInt32BE(21, 0);
+    const { result } = await metadata(flac([[BlockType.PICTURE, reserved]]));
+    assert.strictEqual(result.common.picture?.[0].type, 'Other');
+    assert.isEmpty(result.quality.warnings);
+  });
+
   it('retains the STREAMINFO checksum after reusing the metadata buffer', async () => {
     const data = flac([
       [BlockType.PADDING, Buffer.alloc(4096)],
@@ -203,7 +243,7 @@ describe('FLAC metadata read-ahead', () => {
     data.set(checksum, 26);
     const parser = new FlacParser(new MetadataCollector({}), fromBuffer(data), {});
     const process = vi.spyOn(parser, 'processsStreamInfo');
-    await parser.postId3v2Parse();
+    await parser.parseAudioData();
     assert.deepEqual(process.mock.calls[0][0].fileMD5, checksum);
   });
 
@@ -212,7 +252,7 @@ describe('FLAC metadata read-ahead', () => {
       const tokenizer = fromBuffer(input);
       const peek = vi.spyOn(tokenizer, 'peekBuffer');
       await rejects(
-        new FlacParser(new MetadataCollector({}), tokenizer, { maxMemoryAllocation: limit }).postId3v2Parse(),
+        new FlacParser(new MetadataCollector({}), tokenizer, { maxMemoryAllocation: limit }).parseAudioData(),
         /allocation limit/
       );
       assert.isAtMost(Math.max(...peek.mock.calls.map(([data]) => data.length)), limit);
@@ -230,7 +270,7 @@ describe('FLAC metadata read-ahead', () => {
       const tokenizer = fromBuffer(data.subarray(0, length));
       tokenizer.fileInfo.size = data.length;
       const peek = vi.spyOn(tokenizer, 'peekBuffer');
-      await rejects(new FlacParser(new MetadataCollector({}), tokenizer, {}).postId3v2Parse(), EndOfStreamError);
+      await rejects(new FlacParser(new MetadataCollector({}), tokenizer, {}).parseAudioData(), EndOfStreamError);
       for (const [, options] of peek.mock.calls) {
         assert.isAtMost((options?.position ?? 0) + (options?.length ?? 0), data.length);
       }
@@ -240,7 +280,7 @@ describe('FLAC metadata read-ahead', () => {
   it('propagates non-EOF I/O failures from read-ahead', async () => {
     const tokenizer = fromBuffer(input);
     vi.spyOn(tokenizer, 'peekBuffer').mockRejectedValue(new Error('FLAC read failed'));
-    await rejects(new FlacParser(new MetadataCollector({}), tokenizer, {}).postId3v2Parse(), /FLAC read failed/);
+    await rejects(new FlacParser(new MetadataCollector({}), tokenizer, {}).parseAudioData(), /FLAC read failed/);
   });
 
   it('retains leading ID3v2 and trailing ID3v1 tags without changing their priority', async () => {

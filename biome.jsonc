@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.6.8/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
   "vcs": {
     "enabled": true,
     "clientKind": "git",
@@ -95,6 +95,6 @@
   ],
   "files": {
     "ignoreUnknown": true,
-    "includes": ["biome.jsonc", "lib/**/*.ts", "test/**/*.ts", "doc-gen/**/*.ts", "!**/*.d.ts"]
+    "includes": ["biome.jsonc", "lib/**/*.ts", "test/**/*.ts", "doc/mapping/*.{js,mjs}", "!**/*.d.ts"]
   }
 }
