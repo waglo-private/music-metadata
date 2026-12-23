@@ -1,37 +1,13 @@
+import fs from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import * as mm from '../lib/index.js';
 import { MediaFile, parseBuffer, updateBuffer } from '../lib/index.js';
 import { readTags } from './helpers/read.js';
 import { samplePath } from './helpers/util.js';
+import { riffChunk as chunk, makeWavWithChunks as wav } from './helpers/wav.js';
 
-function chunk(id: string, data: Buffer, pad = 0) {
-  const header = Buffer.alloc(8);
-  header.write(id);
-  header.writeUInt32LE(data.length, 4);
-  return Buffer.concat([header, data, ...(data.length % 2 ? [Buffer.from([pad])] : [])]);
-}
-function wav(extra: Buffer[] = []) {
-  const fmt = Buffer.alloc(16);
-  fmt.writeUInt16LE(1, 0);
-  fmt.writeUInt16LE(1, 2);
-  fmt.writeUInt32LE(8000, 4);
-  fmt.writeUInt32LE(16000, 8);
-  fmt.writeUInt16LE(2, 12);
-  fmt.writeUInt16LE(16, 14);
-  const body = Buffer.concat([
-    Buffer.from('WAVE'),
-    chunk('fmt ', fmt),
-    chunk('JUNK', Buffer.from('odd'), 127),
-    ...extra,
-    chunk('data', Buffer.alloc(1600, 42))
-  ]);
-  const header = Buffer.alloc(8);
-  header.write('RIFF');
-  header.writeUInt32LE(body.length, 4);
-  return Buffer.concat([header, body]);
-}
 function chunks(data: Uint8Array) {
   const buffer = Buffer.from(data);
   const result: { id: string; bytes: Buffer; data: Buffer }[] = [];
@@ -437,5 +413,46 @@ describe('WAV ID3v2.4 writing to a file with RIFF INFO tags', () => {
     const { common } = await parseBuffer(await updateBuffer(input, { trackNumber: 3 }));
     expect(common.trackNumber).toBe(3);
     expect(common.trackTotal).toBe(9);
+  });
+});
+
+describe('Recording date of a broadcast WAV', () => {
+  it.each<[string | null, string | undefined, string]>([
+    ['2016-12-31', '2016-12-31', '2016-12-31'],
+    // The chunk holds full dates only
+    ['2016', '2016', ''],
+    [null, undefined, '']
+  ])('writes recording date %j to a broadcast WAV', async (recordingDate, expected, origination) => {
+    const input = await fs.promises.readFile(path.join(samplePath, 'wav/issue_75.wav'));
+    const written = await mm.parseBuffer(await mm.updateBuffer(input, { recordingDate }));
+    expect(written.common.recordingDate).toBe(expected);
+    const exif = mm.orderTags(written.native.exif);
+    expect(exif['bext.originationDate']).toStrictEqual([origination]);
+    expect(exif['bext.originationTime']).toStrictEqual(['18:13:42']);
+    expect(exif['bext.originator']).toStrictEqual(
+      mm.orderTags((await mm.parseBuffer(input)).native.exif)['bext.originator']
+    );
+  });
+
+  it.each([
+    'wav/issue_75.wav',
+    'flac/Lavf.flac',
+    'ogg/chapters.opus',
+    'mp4/aac-faststart.m4a',
+    'aac/adts-mpeg4-2.aac',
+    'ape/monkeysaudio-date.ape',
+    'asf/13 Thirty Dirty Birds.wma'
+  ])('copies the recording date of a broadcast WAV to %s', async target => {
+    const { common } = await mm.parseFile(path.join(samplePath, 'wav/issue_75.wav'));
+    const output = await mm.updateBuffer(await fs.promises.readFile(path.join(samplePath, target)), common);
+    const copy = await mm.parseBuffer(output);
+    expect(copy.common.recordingDate).toBe('2017-01-16');
+
+    // Other fields do not change it, and it can be removed
+    const edited = await mm.parseBuffer(await mm.updateBuffer(output, { date: '2020-02-03' }));
+    expect(edited.common.recordingDate).toBe('2017-01-16');
+    expect(edited.common.date).toBe('2020-02-03');
+    const removed = await mm.parseBuffer(await mm.updateBuffer(output, { recordingDate: null }));
+    expect(removed.common.recordingDate).toBeUndefined();
   });
 });

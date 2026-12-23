@@ -17,9 +17,6 @@ importers:
       media-typer:
         specifier: ^2.0.0
         version: 2.0.0
-      obug:
-        specifier: ^3.0.0
-        version: 3.0.0
       strtok3:
         specifier: ^10.10.1
         version: 10.10.1

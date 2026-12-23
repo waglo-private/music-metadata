@@ -1,9 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
 import { type ICommonTagsResult, parseBuffer, type TagPatch, updateBuffer } from '../lib/index.js';
+import { samplePath } from './helpers/util.js';
 
-const samples = path.join(import.meta.dirname, 'samples');
+const samples = samplePath;
 const sample = (name: string) => readFile(path.join(samples, name));
 
 type Field = keyof ICommonTagsResult & keyof TagPatch;
@@ -50,6 +50,7 @@ const formats: [name: string, file: string, aliases: Alias[]][] = [
     'MP4',
     'mp4/aac-faststart.m4a',
     [
+      ['----:com.apple.iTunes:Band', 'albumArtist', 'Artist'],
       ['----:com.apple.iTunes:NOTES', 'comments', [{ text: 'Comment' }]],
       ['----:com.apple.iTunes:ALBUMARTISTSORT', 'albumArtistSort', 'Artist, The']
     ]
@@ -77,6 +78,82 @@ describe('a written common field does not read back from another native field', 
       const changed = await updateBuffer(tagged, { [field]: value }, { keepReadAliases: true });
       const tags = Object.values((await parseBuffer(changed, { path: file })).native).flat();
       expect(tags.filter(tag => tag.id === native).map(tag => tag.value)).toEqual(['stale']);
+    });
+  });
+
+  describe('the grouping (GRP1) and the peak level (private frame of the owner PeakValue) of an ID3v2.4 tag', () => {
+    const frame = (id: string, body: string) => {
+      const data = Buffer.from(body, 'latin1');
+      return Buffer.concat([Buffer.from(id), Buffer.from([0, 0, 0, data.length, 0, 0]), data]);
+    };
+    const frames = Buffer.concat([
+      frame('GRP1', '\x03Old'),
+      frame('PRIV', 'PeakValue\0\x2a\0\0\0'),
+      frame('PRIV', 'Other\0data')
+    ]);
+    const tagged = Buffer.concat([
+      Buffer.from('ID3\x04\0\0\0\0\0', 'latin1'),
+      Buffer.from([frames.length]),
+      frames,
+      Buffer.from([255, 251, 144, 196]),
+      Buffer.alloc(413)
+    ]);
+    const read = async (data: Uint8Array) => {
+      const { common, native } = await parseBuffer(data, 'audio/mpeg');
+      const frames = native['ID3v2.4'].map(tag =>
+        tag.id === 'PRIV' ? `PRIV:${(tag.value as { owner_identifier: string }).owner_identifier}` : tag.id
+      );
+      return { grouping: common.grouping, peakLevel: common.peakLevel, frames };
+    };
+
+    it('are read', async () => {
+      expect(await read(tagged)).toEqual({
+        grouping: 'Old',
+        peakLevel: 42,
+        frames: ['GRP1', 'PRIV:PeakValue', 'PRIV:Other']
+      });
+    });
+
+    it('are replaced', async () => {
+      expect(await read(await updateBuffer(tagged, { grouping: 'New', peakLevel: 7 }))).toEqual({
+        grouping: 'New',
+        peakLevel: 7,
+        frames: ['PRIV:Other', 'PRIV:PeakLevel', 'TIT1']
+      });
+    });
+
+    it('are removed, leaving the private frame of another owner', async () => {
+      expect(await read(await updateBuffer(tagged, { grouping: null, peakLevel: null }))).toEqual({
+        grouping: undefined,
+        peakLevel: undefined,
+        frames: ['PRIV:Other']
+      });
+    });
+
+    // The fork: with keepReadAliases, GRP1 and the PeakValue frame are kept; the frame PeakLevel written is replaced
+    it('are kept with keepReadAliases, next to the frames written', async () => {
+      const changed = await read(
+        await updateBuffer(tagged, { grouping: 'New', peakLevel: 7 }, { keepReadAliases: true })
+      );
+      expect(changed.frames.toSorted()).toEqual(['GRP1', 'PRIV:Other', 'PRIV:PeakLevel', 'PRIV:PeakValue', 'TIT1']);
+    });
+
+    it('with keepReadAliases, a PeakLevel frame already there is replaced, not doubled', async () => {
+      const once = await updateBuffer(tagged, { peakLevel: 7 }, { keepReadAliases: true });
+      const twice = await updateBuffer(once, { peakLevel: 9 }, { keepReadAliases: true });
+      const { native } = await parseBuffer(twice, 'audio/mpeg');
+      const levels = native['ID3v2.4'].filter(
+        tag => tag.id === 'PRIV' && (tag.value as { owner_identifier: string }).owner_identifier === 'PeakLevel'
+      );
+      expect(levels).toHaveLength(1);
+      expect((await read(twice)).frames.toSorted()).toEqual(['GRP1', 'PRIV:Other', 'PRIV:PeakLevel', 'PRIV:PeakValue']);
+    });
+
+    it('with keepReadAliases, a removed grouping or peak level leaves GRP1 and PeakValue', async () => {
+      const removed = await read(
+        await updateBuffer(tagged, { grouping: null, peakLevel: null }, { keepReadAliases: true })
+      );
+      expect(removed.frames.toSorted()).toEqual(['GRP1', 'PRIV:Other', 'PRIV:PeakValue']);
     });
   });
 

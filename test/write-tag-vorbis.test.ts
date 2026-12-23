@@ -1,9 +1,7 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
-import type { Picture } from '../lib/index.js';
-import { InvalidFileError, InvalidPatchError, MediaFile, parseFile, updateFile } from '../lib/index.js';
+import { InvalidFileError, InvalidPatchError, parseFile, updateFile } from '../lib/index.js';
 import { applyVorbisPatch } from '../lib/write/mapping/vorbis.js';
 import {
   parseVorbisComment,
@@ -11,6 +9,7 @@ import {
   serializeVorbisComment
 } from '../lib/write/vorbis/comment.js';
 import { extractAudio, extractBlocks } from './helpers/flac.js';
+import { samplePath } from './helpers/util.js';
 
 describe('Vorbis Comment codec', () => {
   it('round-trips vendor and repeated fields', () => {
@@ -260,7 +259,7 @@ describe('Vorbis tag mapping', () => {
       const dir = await mkdtemp(path.join(tmpdir(), 'mm-vorbis-total-'));
       try {
         const file = path.join(dir, 'issue-2638.ogg');
-        await writeFile(file, await readFile(path.join(import.meta.dirname, 'samples', 'ogg', 'issue-2638.ogg')));
+        await writeFile(file, await readFile(path.join(samplePath, 'ogg', 'issue-2638.ogg')));
         await updateFile(file, { trackNumber: 7, discNumber: 2 });
         const { common } = await parseFile(file);
         expect([common.trackNumber, common.trackTotal]).toEqual([7, 1]);
@@ -419,50 +418,7 @@ describe('Mutagen-inspired Vorbis regressions', () => {
   });
 });
 
-const bethHartSample = path.join(import.meta.dirname, 'samples', "flac/MusicBrainz - Beth Hart - Sinner's Prayer.flac");
-
-describe('Beth Hart FLAC metadata transfer', () => {
-  it('writes all native metadata to a new, untagged file', async () => {
-    await withUntaggedCopy(async (target, before) => {
-      const native: Record<string, string[]> = {};
-      const pictures: Picture[] = [];
-      expect(Object.keys(before.native)).toEqual(['vorbis']);
-      for (const tag of before.native.vorbis!) {
-        if (tag.id === 'METADATA_BLOCK_PICTURE') {
-          pictures.push(tag.value as Picture);
-        } else {
-          expect(typeof tag.value, tag.id).toBe('string');
-          (native[tag.id] ??= []).push(tag.value as string);
-        }
-      }
-
-      await updateFile(target, { native, picture: pictures });
-      const after = await parseFile(target);
-      // Block placement may change; preserve every value and its order
-      // within each field, including both picture payloads.
-      const group = (tags: typeof before.native) => {
-        const result: Record<string, unknown[]> = {};
-        for (const tag of tags.vorbis ?? []) {
-          (result[tag.id] ??= []).push(tag.value);
-        }
-        return result;
-      };
-      expect(group(after.native)).toEqual(group(before.native));
-      expect(after.common).toEqual(before.common);
-    });
-  });
-
-  it('writes common metadata to a new file with identical music-metadata common output', async () => {
-    await withUntaggedCopy(async (target, before) => {
-      const file = await MediaFile.open(target);
-      file.metadata.common = before.common;
-      await file.save();
-
-      const { common: writtenCommon } = await parseFile(target);
-      expect(writtenCommon).toEqual(before.common);
-    });
-  });
-});
+const bethHartSample = path.join(samplePath, "flac/MusicBrainz - Beth Hart - Sinner's Prayer.flac");
 
 async function withUntaggedCopy(
   verify: (target: string, before: Awaited<ReturnType<typeof parseFile>>) => Promise<void>

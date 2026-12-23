@@ -1,11 +1,9 @@
-import { createDebug } from 'obug';
-
 import { getMaxMetadataEntries } from '../common/Allocation.js';
 import { BasicParser } from '../common/BasicParser.js';
 import { normalizeBitrate } from '../common/TrackInfo.js';
 import { EbmlContentError, EbmlIterator, ParseAction } from '../ebml/EbmlIterator.js';
 import type { IElementContext } from '../ebml/types.js';
-import type { AnyTagValue, ITrackInfo, IVideoTrack } from '../type.js';
+import type { AnyTagValue, ITag, ITrackInfo, IVideoTrack } from '../type.js';
 import { matroskaDtd } from './MatroskaDtd.js';
 import {
   type IAttachedFile,
@@ -18,7 +16,6 @@ import {
   TrackType
 } from './types.js';
 
-const debug = createDebug('music-metadata:parser:matroska');
 const targetTypes: Readonly<Record<number, string | undefined>> = TargetType;
 
 interface IAlbumCandidate {
@@ -99,6 +96,8 @@ function videoInfo(video: ITrackVideo): IVideoTrack {
 export class MatroskaParser extends BasicParser {
   private tracksByUid = new Map<string, ITrackInfo>();
   private trackStatistics = new Map<string, Map<string, string>>();
+  /** Tags which target a track, by the UID of that track */
+  private trackTags = new Map<string, ITag[]>();
   /** SeekHead positions in the file, ascending */
   private seekOffsets: number[] = [];
   /** First entry of seekOffsets that may still lie ahead */
@@ -133,7 +132,6 @@ export class MatroskaParser extends BasicParser {
 
     const attachmentMimeTypes = new WeakMap<IElementContext, string>();
     const matroskaIterator = new EbmlIterator(this.tokenizer, this.options);
-    debug('Initializing DTD end MatroskaIterator');
     await matroskaIterator.iterate(matroskaDtd, containerSize, {
       // Process tags and attachments one at a time. Never assemble a Segment/root tree.
       collect: element =>
@@ -169,7 +167,6 @@ export class MatroskaParser extends BasicParser {
           case 0x6d80: // ContentEncodings
           case 0x1043a770: // Chapters are not currently exposed by this parser.
           case 0x1c53bb6b: // Cueing Data
-            debug(`Skip element: name=${element.name}, id=0x${element.id.toString(16)}`);
             return ParseAction.IgnoreElement;
           case 0x1f43b675: // cluster
             this.clusterTimecode = undefined;
@@ -184,6 +181,11 @@ export class MatroskaParser extends BasicParser {
                   : undefined
               ) === undefined;
             this.skippedClusterTiming ||= !this.flagScanClusterTiming;
+            if (this.options.skipPostHeaders && this.tracksRead && !this.flagScanClusterTiming) {
+              // What follows the tracks is not asked for: stop at the first Cluster
+              this.clusterBytes = undefined;
+              return ParseAction.TerminateParsing;
+            }
             if (this.flagScanClusterTiming || element.length === -1) {
               return ParseAction.ReadNext;
             }
@@ -199,7 +201,6 @@ export class MatroskaParser extends BasicParser {
               if (next !== undefined) {
                 // Go to next index position
                 const ignoreSize = next - this.tokenizer.position;
-                debug(`Use index to go to next position, ignoring ${ignoreSize} bytes`);
                 this.clusterBytes = undefined; // Clusters may be skipped
                 await this.tokenizer.ignore(ignoreSize);
                 return ParseAction.SkipElement;
@@ -224,10 +225,6 @@ export class MatroskaParser extends BasicParser {
         }
       },
       onElement: async event => {
-        if (debug.enabled) {
-          const value = event.value instanceof Uint8Array ? `${event.value.byteLength} bytes` : event.value;
-          debug(`Received: name=${event.element.name}, value=${value}`);
-        }
         switch (event.id) {
           case 0x4282: // docType
             this.metadata.setFormat('container', `EBML/${event.value}`);
@@ -395,13 +392,26 @@ export class MatroskaParser extends BasicParser {
                 ? (targetTypes[target.targetTypeValue] ?? 'track')
                 : (target?.targetType ?? 'track');
             const isTrackTarget = targetType.toLowerCase() === 'track';
-            const targetUidKeys = (target?.tagTrackUID ?? []).map(uid => this.uidKey(uid)).filter(uid => uid !== '0');
+            const uidKeys = (target?.tagTrackUID ?? []).map(uid => this.uidKey(uid));
+            // A tag without a track UID, or with UID 0, applies to all tracks
+            const isUntargeted = uidKeys.length === 0 || uidKeys.includes('0');
+            const targetUidKeys = uidKeys.filter(uid => uid !== '0');
             const selectedAudioUid = this.selectedAudioTrackUid;
             const targetsSelectedAudio = selectedAudioUid !== undefined && targetUidKeys.includes(selectedAudioUid);
-            const isUntargeted = (target?.tagTrackUID ?? []).length === 0;
+            // A tag which targets a track is a tag of the file as well when that is the selected audio track
+            const isFileTag = isUntargeted || targetsSelectedAudio || !this.tracksRead;
             for (const simpleTag of tag.simpleTags ?? []) {
               const value = simpleTag.string ?? simpleTag.binary;
               if (simpleTag.name && value !== undefined) {
+                for (const uid of targetUidKeys) {
+                  this.metadata.reserveTagValue(value);
+                  const tags = this.trackTags.get(uid) ?? [];
+                  tags.push({ id: `${targetType}:${simpleTag.name}`, value });
+                  this.trackTags.set(uid, tags);
+                }
+                if (!isFileTag) {
+                  continue;
+                }
                 const nameUpper = simpleTag.name.toUpperCase();
                 if (isTrackTarget && nameUpper === 'ALBUM') {
                   this.metadata.addNativeTag('matroska', 'track:ALBUM', value);
@@ -410,20 +420,6 @@ export class MatroskaParser extends BasicParser {
                     targetUIDs: targetUidKeys,
                     untargeted: isUntargeted
                   });
-                } else if (
-                  isTrackTarget &&
-                  (nameUpper === 'DATE' ||
-                    nameUpper === 'DISC' ||
-                    nameUpper === 'COMPOSER' ||
-                    nameUpper === 'ALBUM_ARTIST')
-                ) {
-                  // Map track-level tags only when they target the selected audio track (or are untargeted).
-                  // Tags targeting other tracks are preserved as native tags only.
-                  if (selectedAudioUid !== undefined && !targetsSelectedAudio && !isUntargeted) {
-                    this.metadata.addNativeTag('matroska', `track:${simpleTag.name}`, value);
-                  } else {
-                    await this.addTag(`${targetType}:${simpleTag.name}`, value);
-                  }
                 } else {
                   await this.addTag(`${targetType}:${simpleTag.name}`, value);
                 }
@@ -709,6 +705,12 @@ export class MatroskaParser extends BasicParser {
   }
 
   private applyTrackStatistics(): void {
+    for (const [uid, tags] of this.trackTags) {
+      const track = this.tracksByUid.get(uid);
+      if (track) {
+        track.tags = tags;
+      }
+    }
     for (const [uid, tags] of this.trackStatistics) {
       const track = this.tracksByUid.get(uid);
       if (!track) {

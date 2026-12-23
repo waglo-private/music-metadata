@@ -1,4 +1,3 @@
-import { createDebug } from 'obug';
 import { EndOfStreamError } from 'strtok3';
 import * as Token from 'token-types';
 import { getMaxMetadataEntries, getMaxTotalEntries, validateAllocation } from '../common/Allocation.js';
@@ -8,7 +7,6 @@ import AsfGuid from './AsfGuid.js';
 import * as AsfObject from './AsfObject.js';
 import { AsfContentParseError } from './AsfObject.js';
 
-const debug = createDebug('music-metadata:parser:ASF');
 const headerType = 'asf';
 
 /**
@@ -26,6 +24,7 @@ export class AsfParser extends BasicParser {
   private codecs: AsfObject.ICodecEntry[] = [];
   private extendedStreams = new Map<number, AsfObject.IExtendedStreamPropertiesObject>();
   private streamBitrates = new Map<number, number>();
+  private languages: string[] = [];
   public async parse() {
     const header = await this.readToken<AsfObject.IAsfTopLevelObjectHeader>(AsfObject.TopLevelHeaderObjectToken);
     if (!header.objectId.equals(AsfGuid.HeaderObject)) {
@@ -82,6 +81,10 @@ export class AsfParser extends BasicParser {
         if (name) {
           track.name = name;
         }
+        const language = this.languages[extended.streamLanguageId];
+        if (language) {
+          track.language = language;
+        }
         if (track.video && extended.averageTimePerFrame > 0) {
           track.video.frameRate = 1e7 / extended.averageTimePerFrame;
         }
@@ -109,7 +112,6 @@ export class AsfParser extends BasicParser {
     for (let index = 0; index < numberOfObjectHeaders; ++index) {
       const { header, payloadSize } = await this.readObjectHeader(remainingHeaderSize, 'header');
       // Parse data part of the ASF Object
-      debug('header GUID=%s', header.objectId.str);
       switch (header.objectId.str) {
         case AsfObject.FilePropertiesObject.guid.str: {
           // 3.2
@@ -213,13 +215,11 @@ export class AsfParser extends BasicParser {
 
         case AsfGuid.PaddingObject.str:
           // ToDo: register bytes pad
-          debug('Padding: %s bytes', payloadSize);
           await this.ignorePayload(payloadSize, 'Padding Object');
           break;
 
         default:
           this.metadata.addWarning(`Ignore ASF-Object-GUID: ${header.objectId.str}`);
-          debug('Ignore ASF-Object-GUID: %s', header.objectId.str);
           await this.ignorePayload(payloadSize, `object ${header.objectId.str}`);
       }
       remainingHeaderSize -= header.objectSize;
@@ -314,6 +314,12 @@ export class AsfParser extends BasicParser {
           }
           break;
         }
+
+        case AsfObject.LanguageListObjectState.guid.str:
+          // 4.6
+          this.validateAllocationSize(payloadSize, 'Language List Object');
+          this.languages = await this.readToken<string[]>(new AsfObject.LanguageListObjectState(header));
+          break;
 
         case AsfObject.MetadataObjectState.guid.str: {
           // 4.7

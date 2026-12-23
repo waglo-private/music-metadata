@@ -1,4 +1,3 @@
-import { createDebug } from 'obug';
 import { EndOfStreamError, type ITokenizer, isRandomAccessTokenizer } from 'strtok3';
 import * as Token from 'token-types';
 
@@ -20,7 +19,6 @@ import { VorbisStream } from './vorbis/VorbisStream.js';
 
 export class OggContentError extends makeUnexpectedFileContentError('Ogg') {}
 
-const debug = createDebug('music-metadata:parser:ogg');
 const maxPageSize = PageHeader.len + 255 + 255 * 255;
 
 class OggStream {
@@ -32,6 +30,8 @@ class OggStream {
   public pageBytes = 0;
   /** Bytes of the pages up to the first audio page */
   private headerBytes = 0;
+  /** False when pages of this stream were skipped, of which the size is not known */
+  public sizeKnown = true;
   public closed = false;
   private readonly options: IOptions;
   public pageConsumer?: IPageConsumer;
@@ -49,8 +49,6 @@ class OggStream {
   }
 
   public async parsePage(tokenizer: ITokenizer, header: IPageHeader, segmentTable?: Ogg.ISegmentTable) {
-    debug('serial=%s page#=%s, Ogg.id=%s', header.streamSerialNumber, header.pageSequenceNo, header.capturePattern);
-
     if (segmentTable) {
       if ((await tokenizer.ignore(header.page_segments)) !== header.page_segments) {
         throw new EndOfStreamError();
@@ -58,7 +56,6 @@ class OggStream {
     } else {
       segmentTable = await tokenizer.readToken<Ogg.ISegmentTable>(new SegmentTable(header));
     }
-    debug('totalPageSize=%s', segmentTable.totalPageSize);
     if (
       !header.headerType.firstPage &&
       this.pageConsumer instanceof OpusStream &&
@@ -93,12 +90,6 @@ class OggStream {
       this.headerBytes = this.pageBytes;
     }
     this.lastPageHeader = header;
-    debug(
-      'firstPage=%s, lastPage=%s, continued=%s',
-      header.headerType.firstPage,
-      header.headerType.lastPage,
-      header.headerType.continued
-    );
 
     if (header.headerType.firstPage) {
       this.metadata.setFormat('container', 'Ogg');
@@ -109,26 +100,21 @@ class OggStream {
         .join('');
       switch (asciiId) {
         case 'vorbis': // Ogg/Vorbis
-          debug(`Set Ogg stream serial ${header.streamSerialNumber}, codec=Vorbis`);
           this.pageConsumer = new VorbisStream(this.metadata, this.options);
           break;
         case 'OpusHea': // Ogg/Opus
-          debug('Set page consumer to Ogg/Opus');
           this.pageConsumer = new OpusStream(this.metadata, this.options, tokenizer);
           break;
         case 'Speex  ': // Ogg/Speex
-          debug('Set page consumer to Ogg/Speex');
           this.pageConsumer = new SpeexStream(this.metadata, this.options, tokenizer);
           break;
         case 'fishead': // Ogg Skeleton describes other streams; it is not a media codec.
           this.isSkeleton = true;
           break;
         case 'theora': // Ogg/Theora
-          debug('Set page consumer to Ogg/Theora');
           this.pageConsumer = new TheoraStream(this.metadata, this.options, tokenizer);
           break;
         case 'FLAC': {
-          debug('Set page consumer to Ogg/FLAC');
           const { FlacStream } = await import('./flac/FlacStream.js');
           this.pageConsumer = new FlacStream(this.metadata, this.options, tokenizer);
           break;
@@ -170,8 +156,11 @@ interface ILinkAudio {
  * and for which that page may be looked up at the end of the file.
  * Speex extends the Vorbis consumer, but is not covered.
  */
-function supportsTailLookup(consumer: IPageConsumer | undefined): consumer is VorbisStream {
-  return consumer instanceof OpusStream || consumer?.constructor === VorbisStream;
+function supportsTailLookup(consumer: IPageConsumer | undefined): boolean {
+  return (
+    consumer instanceof TheoraStream ||
+    ((consumer instanceof OpusStream || consumer?.constructor === VorbisStream) && consumer.isMetadataComplete === true)
+  );
 }
 
 /**
@@ -221,7 +210,6 @@ export class OggParser extends BasicParser {
         if (!(error instanceof UnexpectedFileContentError || error instanceof FieldDecodingError)) {
           throw error;
         }
-        debug('Invalid link: %s', error.message);
       }
       for (const { message } of parser.metadata.quality.warnings) {
         this.metadata.addWarning(message);
@@ -305,8 +293,8 @@ export class OggParser extends BasicParser {
     let stoppedEarly = false;
     let tailLookupAttempted = false;
     let trackKindsSet = false;
-    // The final page of the file, and the logical stream it belongs to
-    let tail: { stream: OggStream; header: IPageHeader } | undefined;
+    // The final page of each logical stream which was looked up at the end of the file
+    let tail: Map<OggStream, IPageHeader> | undefined;
     // Coalesce the fixed header and its lacing table into one I/O operation.
     // A peek retains any following payload bytes for sequential tokenizers.
     const headerBuffer =
@@ -332,23 +320,31 @@ export class OggParser extends BasicParser {
         const metadataWasComplete = stream.pageConsumer?.isMetadataComplete;
         await stream.parsePage(this.tokenizer, header, segmentTable);
 
+        const open = [...this.streams.values()].filter(item => !item.closed);
+        const video = open.some(item => item.pageConsumer instanceof TheoraStream);
         if (
-          this.options.duration &&
           !tailLookupAttempted &&
-          // The remaining pages belong to this stream once every other logical stream ended.
-          [...this.streams.values()].every(other => other === stream || other.closed) &&
-          !stream.closed &&
-          supportsTailLookup(stream.pageConsumer) &&
-          stream.pageConsumer.isMetadataComplete &&
+          // With the duration option the pages are read, as their sizes give the bitrate of each stream.
+          // That is not needed for a single audio stream: once every other stream ended, the remaining pages are its own.
+          // Without that option, the final pages give the duration of a video and of the streams which go with it.
+          (this.options.duration ? open.length === 1 && !video : video) &&
+          // All logical streams of this link have begun
+          !header.headerType.firstPage &&
+          open.includes(stream) &&
+          open.every(item => supportsTailLookup(item.pageConsumer)) &&
           // The setup header of Vorbis follows its comments, and does not count for the bitrate
-          (stream.pageConsumer instanceof OpusStream || header.absoluteGranulePosition > 0)
+          (video || stream.pageConsumer?.constructor !== VorbisStream || header.absoluteGranulePosition > 0)
         ) {
           tailLookupAttempted = true;
-          const final = await this.peekTail(header);
-          if (final) {
-            tail = { stream, header: final.header };
-            stream.pageBytes += final.pageBytes;
-            stream.closed = true;
+          tail = await this.peekTail(open);
+          if (tail) {
+            for (const item of open) {
+              item.closed = true;
+              item.sizeKnown = !video;
+            }
+            if (!video) {
+              stream.pageBytes += (this.tokenizer.fileInfo.size as number) - this.tokenizer.position;
+            }
             this.lastPageFound = true;
             stoppedEarly = true;
             break;
@@ -364,13 +360,11 @@ export class OggParser extends BasicParser {
           !(this.options.duration && [...this.streams.values()].some(stream => stream.pageConsumer?.durationOnLastPage))
         ) {
           stoppedEarly = true;
-          debug('Stop processing Ogg stream');
           break;
         }
       } while (![...this.streams.values()].every(item => item.closed));
     } catch (err) {
       if (err instanceof EndOfStreamError) {
-        debug('Reached end-of-stream');
         endOfStream = true;
       } else if (err instanceof OggContentError) {
         this.metadata.addWarning(`Corrupt Ogg content at ${this.tokenizer.position}`);
@@ -388,16 +382,25 @@ export class OggParser extends BasicParser {
         await stream.pageConsumer?.flush();
       }
       // Another stream which ended earlier has its own last page
-      const tailHeader = tail?.stream === stream ? tail.header : undefined;
+      const tailHeader = tail?.get(stream);
       if (stream.pageConsumer instanceof OpusStream) {
         stream.pageConsumer.calculateDuration(endOfStream, tailHeader ?? stream.lastPageHeader);
-      } else if (stream.pageConsumer instanceof VorbisStream && tailHeader) {
+      } else if (
+        (stream.pageConsumer instanceof VorbisStream || stream.pageConsumer instanceof TheoraStream) &&
+        tailHeader
+      ) {
         stream.pageConsumer.calculateDuration(endOfStream, tailHeader);
       } else {
         stream.pageConsumer?.calculateDuration(endOfStream);
       }
       const { duration } = stream.metadata.format;
-      if (this.options.duration && duration && duration > 0 && stream.pageConsumer?.constructor === VorbisStream) {
+      if (
+        this.options.duration &&
+        duration &&
+        duration > 0 &&
+        stream.sizeKnown &&
+        stream.pageConsumer?.constructor === VorbisStream
+      ) {
         // The identification header only holds a nominal bitrate
         stream.metadata.setFormat('bitrate', (stream.audioBytes * 8) / duration);
       }
@@ -409,7 +412,7 @@ export class OggParser extends BasicParser {
         // stream, which the final page lookup gives without reading the pages in between.
         if (format.codec === 'Opus') {
           delete track.bitrate;
-          if (track.duration && track.duration > 0 && stream.closed) {
+          if (track.duration && track.duration > 0 && stream.closed && stream.sizeKnown) {
             track.bitrate = (stream.pageBytes * 8) / track.duration;
           }
         }
@@ -420,7 +423,7 @@ export class OggParser extends BasicParser {
       } else if (format.hasVideo) {
         const track = format.trackInfo[0] ?? { type: TrackType.video, codecName: format.codec };
         track.id = stream.streamSerial;
-        if (track.duration && track.duration > 0 && (stream.closed || endOfStream)) {
+        if (track.duration && track.duration > 0 && (stream.closed || endOfStream) && stream.sizeKnown) {
           track.bitrate = (stream.payloadBytes * 8) / track.duration;
         }
         this.metadata.addStreamInfo(track);
@@ -471,10 +474,10 @@ export class OggParser extends BasicParser {
   }
 
   /**
-   * Look up the final page at the end of the file, without reading the pages in between.
+   * Look up the final page of each of the given streams at the end of the file, without reading the pages in between.
    * Peek without committing the cursor, so an invalid tail can fall back to page scanning.
    */
-  private async peekTail(currentHeader: IPageHeader): Promise<{ header: IPageHeader; pageBytes: number } | undefined> {
+  private async peekTail(open: OggStream[]): Promise<Map<OggStream, IPageHeader> | undefined> {
     const fileSize = this.tokenizer.fileInfo.size;
     // Include any enclosing page header, not just a forged header in its payload.
     // If that does not fit the allocation limit, scan pages sequentially instead.
@@ -500,39 +503,55 @@ export class OggParser extends BasicParser {
     }
     // Scan forwards: a real page must win over a forged page inside its payload.
     for (
-      let offset = buffer.indexOf(0x4f);
-      offset >= 0 && offset <= buffer.length - PageHeader.len;
-      offset = buffer.indexOf(0x4f, offset + 1)
+      let start = buffer.indexOf(0x4f);
+      start >= 0 && start <= buffer.length - PageHeader.len;
+      start = buffer.indexOf(0x4f, start + 1)
     ) {
-      if (buffer[offset + 1] !== 0x67 || buffer[offset + 2] !== 0x67 || buffer[offset + 3] !== 0x53) {
-        continue;
-      }
-      const header = PageHeader.get(buffer, offset);
-      const payloadOffset = offset + PageHeader.len + header.page_segments;
-      if (payloadOffset > buffer.length) {
-        continue;
-      }
-      let pageEnd = payloadOffset;
-      for (let index = offset + PageHeader.len; index < payloadOffset; ++index) {
-        pageEnd += buffer[index];
-      }
-      if (pageEnd !== buffer.length) {
-        continue;
-      }
-      // Reject the enclosing EOF-sized page without accepting an embedded page
-      // later in its payload.
-      if (
-        header.version !== 0 ||
-        (buffer[offset + 5] & ~1) !== 4 ||
-        header.streamSerialNumber !== currentHeader.streamSerialNumber ||
-        header.pageSequenceNo <= currentHeader.pageSequenceNo ||
-        !Number.isSafeInteger(header.absoluteGranulePosition) ||
-        header.absoluteGranulePosition < Math.max(0, currentHeader.absoluteGranulePosition)
+      // Follow the pages from here: they have to end where the file ends
+      const pages: IPageHeader[] = [];
+      let offset = start;
+      while (
+        offset <= buffer.length - PageHeader.len &&
+        buffer[offset] === 0x4f &&
+        buffer[offset + 1] === 0x67 &&
+        buffer[offset + 2] === 0x67 &&
+        buffer[offset + 3] === 0x53
       ) {
-        return;
+        const header = PageHeader.get(buffer, offset);
+        pages.push(header);
+        const payloadOffset = offset + PageHeader.len + header.page_segments;
+        offset = payloadOffset;
+        for (
+          let index = payloadOffset - header.page_segments;
+          index < Math.min(payloadOffset, buffer.length);
+          ++index
+        ) {
+          offset += buffer[index];
+        }
       }
-      // A single logical stream occupies every byte from here up to the end of its final page.
-      return { header, pageBytes: fileSize - this.tokenizer.position };
+      if (offset !== buffer.length) {
+        continue;
+      }
+      // Do not accept a page which is embedded later in the payload of one of these pages.
+      const tail = new Map<OggStream, IPageHeader>();
+      for (const stream of open) {
+        const current = stream.lastPageHeader as IPageHeader;
+        const header = pages.findLast(page => page.streamSerialNumber === stream.streamSerial);
+        if (
+          !header ||
+          header.version !== 0 ||
+          !header.headerType.lastPage ||
+          header.headerType.firstPage ||
+          header.pageSequenceNo <= current.pageSequenceNo ||
+          !Number.isSafeInteger(header.absoluteGranulePosition) ||
+          header.absoluteGranulePosition < Math.max(0, current.absoluteGranulePosition)
+        ) {
+          return;
+        }
+        tail.set(stream, header);
+      }
+      // The file ends with a page of one of these streams, so no other link follows
+      return open.some(stream => stream.streamSerial === pages[pages.length - 1].streamSerialNumber) ? tail : undefined;
     }
   }
 }

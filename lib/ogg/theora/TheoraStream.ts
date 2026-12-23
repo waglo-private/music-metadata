@@ -1,4 +1,3 @@
-import { createDebug } from 'obug';
 import type { ITokenizer } from 'strtok3';
 import type { INativeMetadataCollector } from '../../common/MetadataCollector.js';
 import { makeUnexpectedFileContentError } from '../../ParseError.js';
@@ -7,8 +6,6 @@ import type * as Ogg from '../OggToken.js';
 import { IdentificationHeader, type IIdentificationHeader } from './Theora.js';
 
 class TheoraContentError extends makeUnexpectedFileContentError('Theora') {}
-
-const debug = createDebug('music-metadata:parser:ogg:theora');
 
 /**
  * Ref:
@@ -40,13 +37,18 @@ export class TheoraStream implements Ogg.IPageConsumer {
     }
   }
 
-  public calculateDuration(endOfStream: boolean) {
+  /**
+   * @param endOfStream Whether the end of the input was reached
+   * @param tail Header of the final page, if it was not the last page parsed
+   */
+  public calculateDuration(endOfStream: boolean, tail?: Ogg.IPageHeader) {
     const info = this.identification;
-    const granule = this.lastGranulePosition;
+    const lastPageHeader = tail ?? this.lastPageHeader;
+    const granule = tail ? tail.absoluteGranulePosition : this.lastGranulePosition;
     if (
       !info ||
-      !this.lastPageHeader ||
-      !(endOfStream || this.lastPageHeader.headerType.lastPage) ||
+      !lastPageHeader ||
+      !(endOfStream || lastPageHeader.headerType.lastPage) ||
       granule === undefined ||
       info.frn <= 0 ||
       info.frd <= 0
@@ -68,7 +70,6 @@ export class TheoraStream implements Ogg.IPageConsumer {
    * Parse first Theora Ogg page. the initial identification header packet
    */
   protected async parseFirstPage(_header: Ogg.IPageHeader, pageData: Uint8Array): Promise<void> {
-    debug('First Ogg/Theora page');
     this.metadata.setFormat('codec', 'Theora');
     if (pageData.length < IdentificationHeader.len) {
       throw new TheoraContentError('Truncated Theora identification header');
@@ -77,14 +78,16 @@ export class TheoraStream implements Ogg.IPageConsumer {
     this.identification = idHeader;
     this.metadata.setFormat('bitrate', idHeader.nombr);
     this.metadata.setFormat('hasVideo', true);
+    // The picture is a region of the coded frame, of which the size is a multiple of 16
+    const squarePixels = idHeader.aspn === 0 || idHeader.aspd === 0;
     this.metadata.addStreamInfo({
       type: TrackType.video,
       codecName: 'Theora',
       ...(idHeader.nombr > 0 ? { bitrate: idHeader.nombr } : {}),
       video: {
-        pixelWidth: idHeader.vmbw * 16,
-        pixelHeight: idHeader.vmbh * 16,
-        displayWidth: idHeader.picw,
+        pixelWidth: idHeader.picw,
+        pixelHeight: idHeader.pich,
+        displayWidth: squarePixels ? idHeader.picw : Math.round((idHeader.picw * idHeader.aspn) / idHeader.aspd),
         displayHeight: idHeader.pich,
         ...(idHeader.frd > 0 && idHeader.frn > 0 ? { frameRate: idHeader.frn / idHeader.frd } : {})
       }

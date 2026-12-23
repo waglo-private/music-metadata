@@ -697,7 +697,10 @@ export interface ITrackInfo {
   flagForced?: boolean;
   flagLacing?: boolean;
   name?: string;
+  /** Language as the container gives it: an ISO 639-2 code such as `eng`, or a language tag such as `en-us`. */
   language?: string;
+  /** Native tags held by the track itself (MP4), or which target the track (Matroska). */
+  tags?: ITag[];
   audio?: IAudioTrack;
   video?: IVideoTrack;
 }
@@ -1789,6 +1792,8 @@ export interface IOptions {
   /**
    * default: `false`. If `true`, skips the ID3v1, Lyrics3 and APEv2 tags at the end of MPEG, FLAC and DSF files
    * when other tags were found, so a stream is not read to its end.
+   * A Matroska or WebM file is read up to its first Cluster: tags and cover art behind the Clusters are skipped,
+   * unless `duration` needs the Clusters.
    */
   skipPostHeaders?: boolean;
 

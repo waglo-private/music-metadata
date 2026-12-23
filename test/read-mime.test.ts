@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import mime from 'mime';
-import { assert, expect } from 'vitest';
 
 import * as mm from '../lib/index.js';
 import { CouldNotDetermineFileTypeError, getSupportedMimeTypes, UnsupportedFileTypeError } from '../lib/index.js';
@@ -19,7 +18,7 @@ describe('MIME & extension mapping', () => {
       case '.flac':
       case '.wav':
       case '.ogg':
-        assert.ok(err.message.startsWith('FourCC'), `Only FourCC error allowed, got: ${err.message}`);
+        expect(err.message.startsWith('FourCC'), `Only FourCC error allowed, got: ${err.message}`).toBeTruthy();
         break;
 
       default:
@@ -27,7 +26,7 @@ describe('MIME & extension mapping', () => {
     }
   }
 
-  it('should reject an unknown file', async () => {
+  it('rejects an unknown file', async () => {
     await expect(mm.parseFile(path.join(samplePath, 'flac/flac.flac.jpg'))).rejects.toThrowError({
       asymmetricMatch: (error: Error) =>
         error instanceof UnsupportedFileTypeError &&
@@ -35,13 +34,13 @@ describe('MIME & extension mapping', () => {
     });
   });
 
-  it('should map MIME-types', () => {
+  it('maps MIME-types', () => {
     return Promise.all(
       audioExtension.map(extension => {
         const streamReader = new SourceStream(buf);
         // Convert extension to MIME-Type
         const mimeType = mime.getType(extension);
-        assert.isNotNull(mimeType, `extension: ${extension}`);
+        expect(mimeType, `extension: ${extension}`).not.toBeNull();
 
         return mm.parseStream(streamReader, mimeType).catch(err => {
           handleError(extension, err);
@@ -50,7 +49,7 @@ describe('MIME & extension mapping', () => {
     );
   });
 
-  it('should map on extension as well', () => {
+  it('maps on the extension as well', () => {
     const prom = [];
 
     audioExtension.forEach(extension => {
@@ -65,160 +64,160 @@ describe('MIME & extension mapping', () => {
     return Promise.all(prom);
   });
 
-  it('should be able to handle MIME-type parameter(s)', async () => {
+  it('handles MIME-type parameters', async () => {
     // Wrap stream around buffer, to prevent the `stream.path` is provided
     const buffer = fs.readFileSync(
       path.join(samplePath, "wav/MusicBrainz - Beth Hart - Sinner's Prayer [id3v2.3].wav")
     );
     const stream = new SourceStream(buffer);
-    const metadata = await mm.parseStream(stream);
-    assert.equal(metadata.format.container, 'WAVE');
+    const metadata = await mm.parseStream(stream, 'audio/vnd.wave; codecs=1');
+    expect(metadata.format.container).toBe('WAVE');
   });
 
   describe('Resolve MIME based on content', () => {
-    it('should fall back on content detection in case the extension is useless', async () => {
+    it('falls back on content detection when the extension is useless', async () => {
       const metadata = await mm.parseFile(path.join(samplePath, 'mp3', '1a643e9e0743dee8732554d0e870055a'));
-      assert.equal(metadata.format.container, 'MPEG');
-      assert.equal(metadata.format.codec, 'MPEG 1 Layer 3');
+      expect(metadata.format.container).toBe('MPEG');
+      expect(metadata.format.codec).toBe('MPEG 1 Layer 3');
     });
 
-    it('should throw error on unrecognized MIME-type', async () => {
+    it('throws an error on an unrecognized MIME-type', async () => {
       const streamReader = new SourceStream(buf);
       try {
         await mm.parseStream(streamReader, { mimeType: 'audio/not-existing' });
-        assert.fail('Should throw an Error');
+        expect.fail('Should throw an Error');
       } catch (err) {
-        assert.equal(err.message, 'Failed to determine audio format');
-        assert.instanceOf(err, CouldNotDetermineFileTypeError);
+        expect(err.message).toBe('Failed to determine audio format');
+        expect(err).toBeInstanceOf(CouldNotDetermineFileTypeError);
       }
     });
 
-    it('should throw error on recognized MIME-type which is not supported', async () => {
+    it('throws an error on a recognized MIME-type which is not supported', async () => {
       // Wrap stream around buffer, to prevent the `stream.path` is provided
       const buffer = fs.readFileSync(path.join(samplePath, 'flac/flac.flac.jpg'));
       const stream = new SourceStream(buffer);
 
       try {
         await mm.parseStream(stream, { mimeType: 'audio/not-existing' });
-        assert.fail('Should throw an Error');
+        expect.fail('Should throw an Error');
       } catch (err) {
-        assert.equal(err.message, 'Guessed MIME-type not supported: image/jpeg');
-        assert.instanceOf(err, UnsupportedFileTypeError);
+        expect(err.message).toBe('Guessed MIME-type not supported: image/jpeg');
+        expect(err).toBeInstanceOf(UnsupportedFileTypeError);
       }
     });
 
     async function testFileType(sample: string, container: string) {
       const buffer = await fs.promises.readFile(path.join(samplePath, sample));
       const metadata = await mm.parseBuffer(buffer);
-      assert.equal(metadata.format.container, container, 'parseBuffer without MIME-type or path');
+      expect(metadata.format.container, 'parseBuffer without MIME-type or path').toBe(container);
 
       const stream = new SourceStream(buffer);
       try {
         const metadata = await mm.parseStream(stream);
-        assert.equal(metadata.format.container, container, 'parseStream without MIME-type or path');
+        expect(metadata.format.container, 'parseStream without MIME-type or path').toBe(container);
       } finally {
         stream.destroy();
       }
     }
 
-    it('should recognize CAF', () => {
+    it('recognizes CAF', () => {
       return testFileType(path.join('caf', 'lpcm-le-16bit.caf'), 'CAF');
     });
 
-    it('should recognize AMR', () => {
+    it('recognizes AMR', () => {
       return testFileType(path.join('amr', 'sine-1s.amr'), 'AMR');
     });
 
-    it('should recognize AMR-WB', () => {
+    it('recognizes AMR-WB', () => {
       return testFileType(path.join('amr', 'sine-1s.awb'), 'AMR-WB');
     });
 
-    it('should recognize DSDIFF', () => {
+    it('recognizes DSDIFF', () => {
       return testFileType(path.join('dsdiff', 'DSD64.dff'), 'DSDIFF/DSD');
     });
 
-    it('should recognize AAC', () => {
+    it('recognizes AAC', () => {
       return testFileType(path.join('aac', 'adts-mpeg4.aac'), 'ADTS/MPEG-4');
     });
 
-    it('should recognize AIFF', () => {
+    it('recognizes AIFF', () => {
       return testFileType(path.join('aiff', 'M1F1-int8-AFsp.aif'), 'AIFF');
     });
 
-    it('should recognize AIFF-C', () => {
+    it('recognizes AIFF-C', () => {
       return testFileType(path.join('aiff', 'M1F1-AlawC-AFsp.aif'), 'AIFF-C');
     });
 
-    it('should recognize MP2', () => {
+    it('recognizes MP2', () => {
       return testFileType('mp3/layer2/1971 - 003 - Sweet - Co-Co - CannaPower.mp2', 'MPEG');
     });
 
-    it('should recognize MP3', () => {
+    it('recognizes MP3', () => {
       return testFileType('mp3/04-Strawberry.mp3', 'MPEG');
     });
 
-    it('should recognize WMA', () => {
+    it('recognizes WMA', () => {
       return testFileType(path.join('asf', 'asf.wma'), 'ASF/audio');
     });
 
-    it('should recognize MPEG-4 / m4a', () => {
+    it('recognizes MPEG-4 / m4a', () => {
       return testFileType("mp4/MusicBrainz - Beth Hart - Sinner's Prayer.m4a", 'M4A/mp42/isom');
     });
 
-    it('should recognize MPEG-4 / m4b', () => {
+    it('recognizes MPEG-4 / m4b', () => {
       return testFileType(path.join('mp4', 'issue-127.m4b'), 'M4A/3gp5/isom');
     });
 
-    it('should recognize MPEG-4 / mp4', () => {
+    it('recognizes MPEG-4 / mp4', () => {
       return testFileType(path.join('mp4', 'Mr. Pickles S02E07 My Dear Boy.mp4'), 'mp42/isom');
     });
 
-    it('should recognize FLAC', () => {
+    it('recognizes FLAC', () => {
       return testFileType('flac/flac.flac', 'FLAC');
     });
 
-    it('should recognize OGG', () => {
+    it('recognizes OGG', () => {
       return testFileType(path.join('ogg', 'issue_62.ogg'), 'Ogg');
     });
 
-    it('should recognize WAV', () => {
+    it('recognizes WAV', () => {
       return testFileType("wav/MusicBrainz - Beth Hart - Sinner's Prayer [id3v2.3].wav", 'WAVE');
     });
 
-    it('should recognize APE', () => {
+    it('recognizes APE', () => {
       return testFileType("ape/MusicBrainz - Beth Hart - Sinner's Prayer.ape", "Monkey's Audio");
     });
 
-    it('should recognize WMA (issue 57)', () => {
+    it('recognizes WMA (issue 57)', () => {
       return testFileType(path.join('asf', 'issue_57.wma'), 'ASF/audio');
     });
 
-    it('should recognize WavPack', () => {
+    it('recognizes WavPack', () => {
       return testFileType(path.join('wavpack', "MusicBrainz - Beth Hart - Sinner's Prayer.wv"), 'WavPack');
     });
 
-    it('should recognize SV7', () => {
+    it('recognizes SV7', () => {
       return testFileType(path.join('mpc', 'apev2.sv7.mpc'), 'Musepack, SV7');
     });
 
-    it('should recognize SV8', () => {
+    it('recognizes SV8', () => {
       return testFileType(path.join('mpc', 'bach-goldberg-variatians-05.sv8.mpc'), 'Musepack, SV8');
     });
 
-    it('should recognize DSF', () => {
+    it('recognizes DSF', () => {
       return testFileType(path.join('dsf', '2L-110_stereo-5644k-1b_04_0.1-sec.dsf'), 'DSF');
     });
 
-    it('should recognize MKA', () => {
+    it('recognizes MKA', () => {
       return testFileType(path.join('matroska', '02 - Poxfil - Solid Ground (5 sec).mka'), 'EBML/matroska');
     });
 
-    it('should recognize WebM', () => {
+    it('recognizes WebM', () => {
       return testFileType(path.join('matroska', '02 - Poxfil - Solid Ground (5 sec).opus.webm'), 'EBML/webm');
     });
   });
 
-  it('Supported MIME type list', () => {
+  it('lists the supported MIME types', () => {
     const mimeTypes = getSupportedMimeTypes();
     expect(mimeTypes).to.contain('audio/flac');
     expect(mimeTypes).to.contain('audio/x-flac');

@@ -1,8 +1,8 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import os, { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { MediaFile, UnsupportedFormatError, updateBuffer, updateFile } from '../lib/index.js';
+import type { Picture } from '../lib/index.js';
+import { MediaFile, parseFile, UnsupportedFormatError, updateBuffer, updateFile } from '../lib/index.js';
 import { BlockHeader, BlockType, decodePicture, PICTURE_TYPES, pictureTypeToNumber } from '../lib/tokens/flac.js';
 import { AttachedPictureType } from '../lib/tokens/id3v2.js';
 import { encodePicture } from '../lib/write/flac/write.js';
@@ -10,6 +10,7 @@ import { encodeFrame } from '../lib/write/id3v2/frames.js';
 import { extractAudio, extractBlocks, makeAudio, makeFlac, makeId3Prefix } from './helpers/flac.js';
 import type { ReadResult } from './helpers/read.js';
 import { readTags } from './helpers/read.js';
+import { readSample, samplePath } from './helpers/util.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -27,7 +28,7 @@ describe('FLAC writing', () => {
   describe('AcoustID fingerprint fields', () => {
     async function sample(): Promise<Uint8Array> {
       // 0.1 seconds of generated silence, tagged independently with Mutagen.
-      return new Uint8Array(await readFile(new URL('./samples/flac/acoustid-fingerprint.flac', import.meta.url)));
+      return new Uint8Array(await readSample('flac/acoustid-fingerprint.flac'));
     }
 
     for (const spelling of ['standard', 'legacy', 'both']) {
@@ -317,9 +318,7 @@ describe('FLAC writing', () => {
   );
 
   it.each([0, 1])('bounds merged FLAC padding at the 24-bit limit (excess=%i)', async excess => {
-    const sample = await readFile(
-      new URL("./samples/flac/MusicBrainz - Beth Hart - Sinner's Prayer.flac", import.meta.url)
-    );
+    const sample = await readSample("flac/MusicBrainz - Beth Hart - Sinner's Prayer.flac");
     const audio = extractAudio(sample);
     const blocks = extractBlocks(sample).filter(block => block.type !== BlockType.PADDING);
     const paddedBlocks = [
@@ -690,7 +689,7 @@ describe('competing FLAC tag families', () => {
   ] as const;
 
   it.each(partialEditFlacFixtures)('preserves untouched tags and audio when partially editing %s', async fixture => {
-    const input = await readFile(new URL(`./samples/${fixture}`, import.meta.url));
+    const input = await readSample(`${fixture}`);
     const before = await readTags(input);
     const title = `Partial edit: ${fixture}`;
     const comment = 'round-trip test';
@@ -707,5 +706,79 @@ describe('competing FLAC tag families', () => {
       tags?.filter(tag => !['TITLE', 'COMMENT'].includes(tag.id.toUpperCase()));
     expect(untouched(after.native.vorbis)).toEqual(untouched(before.native.vorbis));
     expect(Buffer.from(extractAudio(output))).toEqual(Buffer.from(extractAudio(input)));
+  });
+});
+
+const bethHartSample = path.join(samplePath, "flac/MusicBrainz - Beth Hart - Sinner's Prayer.flac");
+
+async function withUntaggedCopy(
+  verify: (target: string, before: Awaited<ReturnType<typeof parseFile>>) => Promise<void>
+): Promise<void> {
+  const directory = await mkdtemp(path.join(tmpdir(), 'metadata-transfer-'));
+  try {
+    const input = await readFile(bethHartSample);
+    const before = await parseFile(bethHartSample);
+    // Retain the actual STREAMINFO and audio, but no comments or pictures.
+    const streamInfo = extractBlocks(input).find(block => block.type === 0)!;
+    const bare = Buffer.concat([
+      Buffer.from([0x66, 0x4c, 0x61, 0x43, 0x80, 0, 0, 34]),
+      streamInfo.data,
+      extractAudio(input)
+    ]);
+    const target = path.join(directory, 'output.flac');
+    await writeFile(target, bare);
+    const empty = await parseFile(target);
+    expect(empty.native).toEqual({});
+    expect(empty.common.picture).toBeUndefined();
+
+    await verify(target, before);
+
+    expect(Buffer.from(extractAudio(await readFile(target)))).toEqual(Buffer.from(extractAudio(input)));
+    expect(await readFile(bethHartSample)).toEqual(input);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}
+
+describe('Beth Hart FLAC metadata transfer', () => {
+  it('writes all native metadata to a new, untagged file', async () => {
+    await withUntaggedCopy(async (target, before) => {
+      const native: Record<string, string[]> = {};
+      const pictures: Picture[] = [];
+      expect(Object.keys(before.native)).toEqual(['vorbis']);
+      for (const tag of before.native.vorbis!) {
+        if (tag.id === 'METADATA_BLOCK_PICTURE') {
+          pictures.push(tag.value as Picture);
+        } else {
+          expect(typeof tag.value, tag.id).toBe('string');
+          (native[tag.id] ??= []).push(tag.value as string);
+        }
+      }
+
+      await updateFile(target, { native, picture: pictures });
+      const after = await parseFile(target);
+      // Block placement may change; preserve every value and its order
+      // within each field, including both picture payloads.
+      const group = (tags: typeof before.native) => {
+        const result: Record<string, unknown[]> = {};
+        for (const tag of tags.vorbis ?? []) {
+          (result[tag.id] ??= []).push(tag.value);
+        }
+        return result;
+      };
+      expect(group(after.native)).toEqual(group(before.native));
+      expect(after.common).toEqual(before.common);
+    });
+  });
+
+  it('writes common metadata to a new file with identical music-metadata common output', async () => {
+    await withUntaggedCopy(async (target, before) => {
+      const file = await MediaFile.open(target);
+      file.metadata.common = before.common;
+      await file.save();
+
+      const { common: writtenCommon } = await parseFile(target);
+      expect(writtenCommon).toEqual(before.common);
+    });
   });
 });

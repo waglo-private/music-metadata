@@ -357,6 +357,9 @@ export function editItems(
       replace(`${iTunesPrefix}NOTES`, null);
     }
   }
+  if (patch.albumArtist !== undefined && !keepReadAliases) {
+    replace(`${iTunesPrefix}Band`, null);
+  }
   if (patch.albumArtistSort !== undefined && !keepReadAliases) {
     replace(`${iTunesPrefix}ALBUMARTISTSORT`, null);
   }

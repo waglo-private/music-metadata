@@ -1,10 +1,10 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
 import { type IChapter, MediaFile, parseBuffer, parseFile, updateBuffer } from '../lib/index.js';
+import { samplePath } from './helpers/util.js';
 
-const samples = path.join(import.meta.dirname, 'samples');
+const samples = samplePath;
 const sample = (name: string) => readFile(path.join(samples, name));
 const audio = Buffer.from([255, 251, 144, 196, ...new Uint8Array(413)]);
 

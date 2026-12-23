@@ -1,12 +1,11 @@
-import { createDebug } from 'obug';
 import type { ITokenizer } from 'strtok3';
 import * as AtomToken from './AtomToken.js';
 import { Header, Mp4ContentError } from './AtomToken.js';
 
 export type AtomDataHandler = (atom: Atom, remaining: number) => Promise<void>;
 
-const debug = createDebug('music-metadata:parser:MP4:Atom');
 const maxAtomDepth = 64;
+const userDataTerminatorLength = 4;
 
 export class Atom {
   public static async readAtom(
@@ -28,7 +27,6 @@ export class Atom {
     if (remaining < AtomToken.Header.len) {
       throw new Mp4ContentError('Truncated atom header');
     }
-    debug(`Reading next token on offset=${offset}...`); //  buf.toString('ascii')
     const header = await tokenizer.readToken<AtomToken.IAtomHeader>(AtomToken.Header);
     const extended = header.length === 1n;
     if (extended) {
@@ -53,9 +51,6 @@ export class Atom {
     const payloadLength = length - headerLength;
     reserveAtom();
     const atomBean = new Atom(header, extended, parent, payloadLength, reserveAtom);
-    debug(
-      `parse atom name=${atomBean.atomPath}, extended=${atomBean.extended}, offset=${offset}, len=${atomBean.header.length}`
-    ); //  buf.toString('ascii')
     await atomBean.readData(tokenizer, dataHandler, payloadLength);
     return atomBean;
   }
@@ -91,17 +86,39 @@ export class Atom {
     while (size > 0) {
       if (size === Number.POSITIVE_INFINITY) {
         // An open-ended container ends only at clean EOF, before the next header.
-        const bytesRead = await tokenizer.peekBuffer(new Uint8Array(Header.len), { mayBeLess: true });
+        const header = new Uint8Array(Header.len);
+        const bytesRead = await tokenizer.peekBuffer(header, { mayBeLess: true });
         if (bytesRead === 0) {
           return;
         }
         if (bytesRead < Header.len) {
+          if (this.isUserDataTerminator(header, bytesRead)) {
+            await tokenizer.ignore(bytesRead);
+            return;
+          }
           throw new Mp4ContentError('Truncated atom header');
+        }
+      }
+      if (size === userDataTerminatorLength && this.header.name === 'udta') {
+        const remainder = new Uint8Array(userDataTerminatorLength);
+        const bytesRead = await tokenizer.peekBuffer(remainder, { mayBeLess: true });
+        if (this.isUserDataTerminator(remainder, bytesRead)) {
+          await tokenizer.ignore(bytesRead);
+          return;
         }
       }
       const atomBean = await Atom.readAtom(tokenizer, dataHandler, this, size, this.reserveAtom);
       size = atomBean.header.length === 0n ? 0 : size - Number(atomBean.header.length);
     }
+  }
+
+  /** QuickTime: the user data list may end with a 32-bit zero */
+  private isUserDataTerminator(remainder: Uint8Array, length: number): boolean {
+    return (
+      this.header.name === 'udta' &&
+      length === userDataTerminatorLength &&
+      remainder.subarray(0, length).every(byte => byte === 0)
+    );
   }
 
   private async readData(tokenizer: ITokenizer, dataHandler: AtomDataHandler, remaining: number): Promise<void> {
